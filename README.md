@@ -68,6 +68,25 @@ Demucs gives clean stems and exact scoring. Without it:
 * **Web app:** when a song loads, the browser separates the vocals itself (a few seconds). It looks at each frequency and moment for sound that sits in the centre of the stereo mix, in the voice range, and is sustained like singing rather than short like a drum hit. That removes much more of the voice than a simple filter, and gives a usable melody, though echo and backing vocals can remain. Scores are approximate.
 * **Linux app:** a live centre-cut filter lowers the vocals, and the melody is guessed from the full mix, so scores are rough. The Omarchy installer sets up Demucs.
 
+## Syncing lyrics automatically
+
+Lyrics from LRCLIB are often timed for a different release of the song. `scripts/sync-lyrics.mjs` re-times them against your recording:
+
+```sh
+scripts/install-whisper.sh                 # once: whisper.cpp + speech model (~574 MB)
+npm run sync -- "capim"                    # a library song, by title or id
+npm run sync -- "capim" --lang pt --dry-run   # preview without saving
+node scripts/sync-lyrics.mjs --audio song.mp3 --lyrics song.lrc --out synced.lrc
+```
+
+1. **Vocals.** It uses the Demucs vocal stem when the song has one; otherwise it separates the vocals itself.
+2. **Words.** Whisper transcribes the singing with a time for every word, using the lyrics as a hint.
+3. **Matching.** The lyric text is lined up with what Whisper heard, tolerating mishearings, missing words, ad-libs and repeated choruses. Lines get the time of their first sung word, and every word gets its own time, so the highlight follows each word.
+4. **Waveform.** Each line start is snapped onto the moment the voice comes in.
+5. Lines Whisper missed keep their old timing, moved along with their neighbours, or are spread between them.
+
+Without Whisper (`--no-whisper`, or when it isn't installed), lyrics that already have timestamps are fitted to the vocal onsets: the overall shift and tempo first, then small per-line corrections. The previous lyrics are always kept as `lyrics.backup-<date>.lrc` in the song's folder.
+
 ## Example: "Break of Dawn" (Michael Jackson)
 
 Songs and lyrics are not bundled. Use your own copy of the track.
