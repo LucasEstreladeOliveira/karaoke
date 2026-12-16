@@ -1,0 +1,11 @@
+{
+  "name": "karaoke",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Local karaoke: add songs and lyrics, sing with the vocals turned down.",
+  "scripts": {
+    "start": "node server/server.js"
+  },
+  "engines": { "node": ">=20" }
+}
