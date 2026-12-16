@@ -1,0 +1,16 @@
+[Desktop Entry]
+Type=Application
+Name=Karaoke
+GenericName=Karaoke player
+Comment=Sing along with the vocals turned down
+Exec=karaoke
+Icon=karaoke
+Terminal=false
+Categories=AudioVideo;Audio;Player;
+Keywords=karaoke;sing;lyrics;music;
+StartupWMClass=karaoke
+Actions=fullscreen;
+
+[Desktop Action fullscreen]
+Name=Karaoke on the TV (full screen)
+Exec=karaoke --fullscreen
