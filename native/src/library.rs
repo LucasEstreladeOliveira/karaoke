@@ -9,7 +9,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// Serialises read-modify-write of meta.json between the UI and the separation worker.
 static META_LOCK: Mutex<()> = Mutex::new(());
 
+/// Formats stored in the library as they are.
 pub const AUDIO_EXT: &[&str] = &["mp3", "wav", "flac", "ogg", "m4a", "aac", "opus", "webm"];
+/// Everything the import accepts: the above, AIFF (converted to WAV) and CD track files (ripped).
+pub const IMPORT_EXT: &[&str] = &["mp3", "wav", "flac", "ogg", "m4a", "aac", "opus", "webm", "aif", "aiff", "cda"];
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 pub struct Stems {
@@ -160,30 +163,59 @@ impl Library {
         (i.exists() && v.exists()).then_some((i, v))
     }
 
-    /// Copy an audio file into the library as a new song.
+    /// Add a file to the library as a new song. Audio files are copied as they are; AIFF is
+    /// converted to WAV; a `.cda` track file is ripped from the CD in the drive.
     pub fn import(&self, src: &Path) -> std::io::Result<Song> {
         let ext = src
             .extension()
             .and_then(|e| e.to_str())
             .map(|e| e.to_lowercase())
             .unwrap_or_default();
-        if !AUDIO_EXT.contains(&ext.as_str()) {
-            return Err(std::io::Error::other(format!("Unsupported file type .{ext}")));
+        let stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or("Untitled");
+        let (artist, title) = guess_title(stem);
+        match ext.as_str() {
+            "cda" => {
+                let bytes = std::fs::read(src)?;
+                let info = crate::cd::parse_cda(&bytes)
+                    .ok_or_else(|| std::io::Error::other("This .cda file is damaged or not a CD track file"))?;
+                let track = crate::cd::track_for_cda(&info).map_err(std::io::Error::other)?;
+                // "Track01.cda" says nothing useful: name it by track number.
+                let title = if title.to_lowercase().starts_with("track") { format!("Track {:02}", info.track) } else { title };
+                self.create_song(&title, &artist, "wav", |dest| crate::cd::rip(&track, dest))
+            }
+            "aif" | "aiff" => self.create_song(&title, &artist, "wav", |dest| crate::cd::aiff_to_wav(src, dest)),
+            e if AUDIO_EXT.contains(&e) => {
+                self.create_song(&title, &artist, e, |dest| std::fs::copy(src, dest).map(|_| ()).map_err(|x| x.to_string()))
+            }
+            _ => Err(std::io::Error::other(format!("Unsupported file type .{ext}"))),
         }
+    }
+
+    /// Rip one track of the CD in the drive into the library.
+    pub fn import_cd_track(&self, track: &crate::cd::Track, title: &str, artist: &str) -> std::io::Result<Song> {
+        self.create_song(title, artist, "wav", |dest| crate::cd::rip(track, dest))
+    }
+
+    /// Make a song folder, let `fill` write the audio file, then write meta.json.
+    fn create_song(
+        &self,
+        title: &str,
+        artist: &str,
+        ext: &str,
+        fill: impl FnOnce(&Path) -> Result<(), String>,
+    ) -> std::io::Result<Song> {
         let id = new_id();
         let dir = self.dir(&id);
         std::fs::create_dir_all(&dir)?;
         let original = format!("original.{ext}");
-        if let Err(e) = std::fs::copy(src, dir.join(&original)) {
+        if let Err(e) = fill(&dir.join(&original)) {
             let _ = std::fs::remove_dir_all(&dir);
-            return Err(e);
+            return Err(std::io::Error::other(e));
         }
-        let stem = src.file_stem().and_then(|s| s.to_str()).unwrap_or("Untitled");
-        let (artist, title) = guess_title(stem);
         let song = Song {
             id,
-            title,
-            artist,
+            title: if title.trim().is_empty() { "Untitled".into() } else { title.trim().to_string() },
+            artist: artist.trim().to_string(),
             original,
             offset: 0.0,
             created_at: now_iso(),

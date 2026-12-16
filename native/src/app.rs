@@ -55,6 +55,14 @@ pub struct SearchState {
     pub results: Option<Result<Vec<Hit>, String>>,
 }
 
+/// The "From CD" window.
+pub struct CdWindow {
+    pub rx: Option<Receiver<Result<crate::cd::Disc, String>>>,
+    pub disc: Option<Result<crate::cd::Disc, String>>,
+    pub selected: Vec<bool>,
+    pub artist: String,
+}
+
 pub struct Toast {
     pub text: String,
     pub error: bool,
@@ -82,6 +90,7 @@ pub struct KaraokeApp {
     pub inputs: Vec<DeviceInfo>,
     pub lyric_family: FontFamily,
     pub start_fullscreen: bool,
+    pub cd: Option<CdWindow>,
 }
 
 impl KaraokeApp {
@@ -120,6 +129,7 @@ impl KaraokeApp {
             inputs: Vec::new(),
             lyric_family,
             start_fullscreen,
+            cd: None,
         };
         if let Some(e) = app.engine.output_error.clone() {
             app.toast_err(e);
@@ -157,12 +167,15 @@ impl KaraokeApp {
             .filter(|p| {
                 p.extension()
                     .and_then(|e| e.to_str())
-                    .is_some_and(|e| crate::library::AUDIO_EXT.contains(&e.to_lowercase().as_str()))
+                    .is_some_and(|e| crate::library::IMPORT_EXT.contains(&e.to_lowercase().as_str()))
             })
             .collect();
         if files.is_empty() {
-            self.toast_err("Those are not audio files (MP3, FLAC, WAV, M4A, OGG, OPUS)");
+            self.toast_err("Those are not audio files (MP3, FLAC, WAV, M4A, OGG, OPUS, AIFF or CD .cda tracks)");
             return;
+        }
+        if files.iter().any(|f| f.extension().is_some_and(|e| e.eq_ignore_ascii_case("cda"))) {
+            self.toast("Ripping from the CD. This takes about a minute per track.");
         }
         self.importing += files.len();
         let lib = self.lib.clone();
@@ -178,7 +191,7 @@ impl KaraokeApp {
     pub fn pick_files(&mut self) {
         if let Some(files) = rfd::FileDialog::new()
             .set_title("Add songs")
-            .add_filter("Audio", crate::library::AUDIO_EXT)
+            .add_filter("Audio", crate::library::IMPORT_EXT)
             .pick_files()
         {
             self.import_files(files);
@@ -438,6 +451,108 @@ impl KaraokeApp {
         self.show_settings = true;
     }
 
+    pub fn open_cd(&mut self, ctx: &egui::Context) {
+        let (tx, rx) = channel();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::cd::read_disc());
+            ctx.request_repaint();
+        });
+        self.cd = Some(CdWindow { rx: Some(rx), disc: None, selected: Vec::new(), artist: String::new() });
+    }
+
+    fn draw_cd(&mut self, ctx: &egui::Context) {
+        let t = self.t.clone();
+        let Some(w) = self.cd.as_mut() else { return };
+        if let Some(rx) = &w.rx {
+            if let Ok(r) = rx.try_recv() {
+                if let Ok(d) = &r {
+                    w.selected = vec![true; d.tracks.len()];
+                    if d.name != "Audio CD" {
+                        w.artist = d.name.clone();
+                    }
+                }
+                w.disc = Some(r);
+                w.rx = None;
+            }
+        }
+        let mut open = true;
+        let mut rip: Option<Vec<crate::cd::Track>> = None;
+        let mut retry = false;
+        egui::Window::new("Add songs from a CD")
+            .open(&mut open)
+            .collapsible(false)
+            .default_width(460.0)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| match &w.disc {
+                None => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Reading the disc…");
+                    });
+                }
+                Some(Err(e)) => {
+                    ui.label(RichText::new(e).color(t.warn));
+                    if ui.button("Try again").clicked() {
+                        retry = true;
+                    }
+                }
+                Some(Ok(disc)) => {
+                    ui.label(RichText::new(format!("{} · {} tracks", disc.name, disc.tracks.len())).color(t.muted));
+                    ui.horizontal(|ui| {
+                        ui.label("Artist");
+                        ui.add(egui::TextEdit::singleline(&mut w.artist).hint_text("Optional").desired_width(260.0));
+                    });
+                    ui.horizontal(|ui| {
+                        if ui.small_button("All").clicked() {
+                            w.selected.iter_mut().for_each(|s| *s = true);
+                        }
+                        if ui.small_button("None").clicked() {
+                            w.selected.iter_mut().for_each(|s| *s = false);
+                        }
+                    });
+                    egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                        for (i, tr) in disc.tracks.iter().enumerate() {
+                            let label = format!("Track {:02}    {}", tr.number, crate::ui_library::fmt_time(tr.seconds));
+                            ui.checkbox(&mut w.selected[i], RichText::new(label).monospace());
+                        }
+                    });
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new("Tracks are named \"Track 01\" and so on; rename them in the lyrics editor.")
+                            .size(12.0)
+                            .color(t.muted),
+                    );
+                    let n = w.selected.iter().filter(|s| **s).count();
+                    let button = egui::Button::new(RichText::new(format!("Rip {n} track(s)")).strong().color(t.accent_ink)).fill(t.accent);
+                    if ui.add_enabled(n > 0, button).clicked() {
+                        rip = Some(disc.tracks.iter().zip(&w.selected).filter(|(_, s)| **s).map(|(t, _)| t.clone()).collect());
+                    }
+                }
+            });
+        let artist = w.artist.clone();
+        if retry {
+            self.open_cd(ctx);
+            return;
+        }
+        if let Some(tracks) = rip {
+            self.importing += tracks.len();
+            let (lib, tx) = (self.lib.clone(), self.import_tx.clone());
+            std::thread::spawn(move || {
+                for tr in tracks {
+                    let title = format!("Track {:02}", tr.number);
+                    let r = lib.import_cd_track(&tr, &title, &artist).map_err(|e| format!("Track {}: {e}", tr.number));
+                    let _ = tx.send(r);
+                }
+            });
+            self.toast("Ripping from the CD. This takes about a minute per track.");
+            open = false;
+        }
+        if !open {
+            self.cd = None;
+        }
+    }
+
     /// A small rounded status tag.
     pub fn tag(&self, ui: &mut egui::Ui, text: &str, color: Color32) {
         egui::Frame::new()
@@ -466,6 +581,9 @@ impl eframe::App for KaraokeApp {
         }
         if self.show_settings {
             self.draw_settings(&ctx);
+        }
+        if self.cd.is_some() {
+            self.draw_cd(&ctx);
         }
         self.draw_toasts(&ctx);
     }

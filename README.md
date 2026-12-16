@@ -44,6 +44,10 @@ Songs and lyrics are not bundled. Use your own copy of the track.
 
 If no timed version matches your file, paste plain lyrics instead. In the editor, press **Space** to play and **Enter** at the start of each line to time it. **Backspace** undoes the last tap.
 
+## Songs from a CD (Linux app)
+
+Click **From CD** in the library to rip tracks straight from the disc in the drive. On Linux this uses `cdparanoia`, which the Omarchy installer adds; on macOS it reads the AIFF files the system shows for an audio CD. You can also drop the `.cda` files Windows shows for a CD: a `.cda` is only a pointer to a track, so the app rips that track from the disc, after checking that the disc in the drive matches. AIFF files are converted to WAV on import. From a terminal: `karaoke --import FILE...`.
+
 ## Linux (Omarchy)
 
 ```sh

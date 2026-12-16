@@ -24,6 +24,9 @@ impl KaraokeApp {
                         {
                             self.pick_files();
                         }
+                        if ui.button("From CD").on_hover_text("Rip tracks from an audio CD").clicked() {
+                            self.open_cd(ui.ctx());
+                        }
                         if ui.button("Settings").clicked() {
                             self.open_settings();
                         }
@@ -48,7 +51,7 @@ impl KaraokeApp {
                 if self.importing > 0 {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label(RichText::new(format!("Adding {} file(s)…", self.importing)).color(t.muted));
+                        ui.label(RichText::new(format!("Adding {} song(s)…", self.importing)).color(t.muted));
                     });
                     ui.add_space(8.0);
                 }
@@ -174,7 +177,7 @@ impl KaraokeApp {
         p.text(
             c + vec2(0.0, 16.0),
             egui::Align2::CENTER_CENTER,
-            "MP3, FLAC, WAV, M4A or OGG. Name files \"Artist - Title.mp3\" and the title fills itself in.",
+            "MP3, FLAC, WAV, M4A, OGG, AIFF, or .cda tracks from a CD in the drive. Name files \"Artist - Title.mp3\" and the title fills itself in.",
             egui::FontId::proportional(14.0),
             t.muted,
         );

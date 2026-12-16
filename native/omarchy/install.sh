@@ -18,7 +18,7 @@ features=(--features pipewire)
 [[ "${1:-}" == "--no-pipewire" ]] && features=()
 
 say "Installing build dependencies"
-pkgs=(clang pkgconf pipewire libxkbcommon wayland mesa)
+pkgs=(clang pkgconf pipewire libxkbcommon wayland mesa cdparanoia)
 command -v cargo >/dev/null || pkgs+=(rust)
 sudo pacman -S --needed --noconfirm "${pkgs[@]}"
 
