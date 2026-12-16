@@ -1,5 +1,6 @@
 // Audio engine. Two modes:
-//  - "stems":    instrumental + vocals tracks (from Demucs), mixed with independent gains.
+//  - "stems":    instrumental + vocals tracks, mixed with independent gains. They come from
+//                Demucs (quality "demucs") or from the in-browser separator (quality "split").
 //  - "fallback": the original track through a mid/side filter network that cuts the
 //                centre-panned voice band but keeps bass, cymbals and stereo instruments.
 // Both play from decoded AudioBuffers so tracks stay sample-locked when seeking.
@@ -11,6 +12,7 @@ export class Engine extends EventTarget {
     this.master = this.ctx.createGain();
     this.master.connect(this.ctx.destination);
     this.mode = null;
+    this.quality = null; // "demucs" | "split" | "filter"
     this.buffers = {};
     this.sources = [];
     this.playing = false;
@@ -90,8 +92,36 @@ export class Engine extends EventTarget {
     return this.ctx.decodeAudioData(bytes.buffer);
   }
 
-  /** Load a song. Uses stems when available, unless forceFallback. */
-  async load(song, { onProgress, forceFallback = false } = {}) {
+  /** Separate a decoded song into instrumental + vocals in a worker. */
+  _split(orig, onProgress) {
+    const L = orig.getChannelData(0).slice();
+    const R = orig.getChannelData(orig.numberOfChannels > 1 ? 1 : 0).slice();
+    return new Promise((resolve, reject) => {
+      const w = new Worker(new URL('./separate-worker.js', import.meta.url), { type: 'module' });
+      this._splitWorker = w;
+      w.onmessage = (e) => {
+        if (e.data.progress != null) return onProgress?.(e.data.progress);
+        w.terminate();
+        if (!e.data.ok) return reject(new Error(e.data.error));
+        const make = (a, b) => {
+          const buf = this.ctx.createBuffer(2, a.length, orig.sampleRate);
+          buf.copyToChannel(a, 0);
+          buf.copyToChannel(b, 1);
+          return buf;
+        };
+        resolve({ inst: make(e.data.instL, e.data.instR), voc: make(e.data.vocL, e.data.vocR) });
+      };
+      w.onerror = (e) => { w.terminate(); reject(new Error(e.message || 'separator failed')); };
+      w.postMessage({ L, R, rate: orig.sampleRate }, [L.buffer, R.buffer]);
+    });
+  }
+
+  /**
+   * Load a song. Uses Demucs stems when available, unless forceFallback. Otherwise, with split,
+   * separates the vocals in the browser (onStage('split') announces it); else the live filter.
+   */
+  async load(song, { onProgress, onStage, forceFallback = false, split = false } = {}) {
+    this._splitWorker?.terminate();
     this.stop();
     this.buffers = {};
     const useStems = !forceFallback && song.audio.instrumental && song.audio.vocals;
@@ -104,11 +134,27 @@ export class Engine extends EventTarget {
       ]);
       this.buffers = { inst, voc };
       this.mode = 'stems';
+      this.quality = 'demucs';
       this.duration = Math.max(inst.duration, voc.duration);
     } else {
-      const orig = await this._decode(song.audio.original, onProgress);
-      this.buffers = { orig };
-      this.mode = 'fallback';
+      const orig = await this._decode(song.audio.original, split ? (x) => onProgress?.(x * 0.3) : onProgress);
+      let parts = null;
+      if (split) {
+        onStage?.('split');
+        parts = await this._split(orig, (x) => onProgress?.(0.3 + 0.7 * x)).catch((e) => {
+          console.warn('In-browser separation failed, using the live filter:', e);
+          return null;
+        });
+      }
+      if (parts) {
+        this.buffers = parts;
+        this.mode = 'stems';
+        this.quality = 'split';
+      } else {
+        this.buffers = { orig };
+        this.mode = 'fallback';
+        this.quality = 'filter';
+      }
       this.duration = orig.duration;
     }
     this.pausedAt = 0;

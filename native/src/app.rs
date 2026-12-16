@@ -42,8 +42,6 @@ pub struct SingState {
     pub last_song_t: Option<f64>,
     pub mic_buf: Vec<f32>,
     pub level: f32,
-    pub live: u32,
-    pub live_at: Instant,
     pub pop: Option<(&'static str, u32, Instant)>,
     pub card: Option<crate::ui_score::Card>,
 }
@@ -295,8 +293,6 @@ impl KaraokeApp {
                         last_song_t: None,
                         mic_buf: Vec::new(),
                         level: 0.0,
-                        live: 0,
-                        live_at: Instant::now(),
                         pop: None,
                         card: None,
                     })

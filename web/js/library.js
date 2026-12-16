@@ -93,7 +93,7 @@ export class Library {
       const lyr = s.lyricsState === 'synced' ? '<span class="tag ok">Synced lyrics</span>'
         : s.lyricsState === 'plain' ? '<span class="tag warn">Lyrics not synced</span>'
         : '<span class="tag warn">No lyrics</span>';
-      const best = s.bestScore ? `<span class="tag song-best" title="Best score">Best ${s.bestScore.score} · ${esc(s.bestScore.grade)}</span>` : '';
+      const best = s.bestScore ? `<span class="tag song-best" title="Best score">Best ${s.bestScore.score} · ${esc(s.bestScore.grade)}${s.bestScore.level ? ` (${esc(s.bestScore.level[0].toUpperCase() + s.bestScore.level.slice(1))})` : ''}</span>` : '';
       const canSeparate = demucs && (st === 'none' || st === 'error');
       return `
         <li class="song" data-id="${s.id}">

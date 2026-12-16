@@ -115,7 +115,8 @@ impl KaraokeApp {
                                         if let Some(b) = s.extra.get("bestScore") {
                                             let sc = b.get("score").and_then(|v| v.as_u64()).unwrap_or(0);
                                             let g = b.get("grade").and_then(|v| v.as_str()).unwrap_or("");
-                                            self.tag(ui, &format!("Best {sc} · {g}"), t.text);
+                                            let lv = b.get("level").and_then(|v| v.as_str()).map(|k| format!(" ({})", crate::score::level(k).name)).unwrap_or_default();
+                                            self.tag(ui, &format!("Best {sc} · {g}{lv}"), t.text);
                                         }
                                         match e.lyrics {
                                             LyricsState::Synced => self.tag(ui, "Synced lyrics", t.ok),

@@ -329,6 +329,7 @@ async function handleApi(req, res, url) {
       if (typeof body.duration === 'number' && Number.isFinite(body.duration)) meta.duration = body.duration;
       if (body.lastScore && typeof body.lastScore.score === 'number') {
         const entry = { score: Math.max(0, Math.min(100, Math.round(body.lastScore.score))), grade: String(body.lastScore.grade || '').slice(0, 2), at: new Date().toISOString() };
+        if (['easy', 'medium', 'hard', 'expert'].includes(body.lastScore.level)) entry.level = body.lastScore.level;
         meta.lastScore = entry;
         if (!meta.bestScore || entry.score > meta.bestScore.score) meta.bestScore = entry;
       }
@@ -368,7 +369,7 @@ async function handleApi(req, res, url) {
     if (req.method === 'PUT') {
       const body = await readJson(req, 20_000_000);
       if (body.version !== 1 || !Array.isArray(body.f0) || typeof body.hop !== 'number') return send(res, 400, { error: 'Bad melody' });
-      await fsp.writeFile(file, JSON.stringify({ version: 1, source: body.source === 'mix' ? 'mix' : 'stems', hop: body.hop, f0: body.f0 }));
+      await fsp.writeFile(file, JSON.stringify({ version: 1, algo: Number(body.algo) || 1, source: ['mix', 'split'].includes(body.source) ? body.source : 'stems', hop: body.hop, f0: body.f0 }));
       return send(res, 200, { ok: true });
     }
     return send(res, 405, { error: 'Method not allowed' });

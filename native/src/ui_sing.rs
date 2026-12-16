@@ -60,7 +60,9 @@ impl KaraokeApp {
         }
         self.tick_score(s);
 
-        self.sing_keys(&ctx, s);
+        if !s.card.as_ref().is_some_and(|c| c.revealing()) {
+            self.sing_keys(&ctx, s);
+        }
         if self.engine.take_ended() {
             s.last_activity = Instant::now();
             self.finish_score(s);
@@ -81,6 +83,9 @@ impl KaraokeApp {
             let off = s.song.offset;
             let _ = self.lib.update(&s.song.id, |m| m.offset = off);
             s.offset_changed = None;
+            if !self.engine.is_playing() {
+                self.reset_score(s); // move the lane with the lyrics
+            }
         }
 
         // Stage
@@ -90,8 +95,7 @@ impl KaraokeApp {
             let time = ctx.input(|i| i.time);
             self.paint_background(&painter, rect, time);
             let pos = self.engine.position() + s.song.offset;
-            let lane_t = self.engine.position() - if self.scoring_active(s) { self.engine.input_latency() } else { 0.0 };
-            let lyric_rect = self.paint_lane(&painter, rect, s, lane_t);
+            let lyric_rect = self.paint_lane(&painter, rect, s, self.engine.position());
             if s.lyrics.synced {
                 self.paint_synced(&painter, lyric_rect, s, pos);
             } else {

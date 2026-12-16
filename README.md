@@ -46,9 +46,27 @@ Open **Mic & score** in the sing view and pick your setup:
 | Timing | 20% | Starting each phrase within 0.15 s of the original gets full credit, fading to none at 0.4 s. |
 | Coverage | 15% | How much of the sung part you actually sang. |
 
-Pauses never count, and parts you skip aren't held against you. Each lyric line gets a rating (Perfect, Great, Good, Miss), and the song ends with a score card: total, grade (S ≥ 90, A ≥ 80, B ≥ 65, C ≥ 50, D), and best and worst lines. The best score shows in the library. *Easy mode* scores only the shape of the melody, so singing the whole song in another key still counts. Raise *Delay correction* if your dots in the pitch lane trail the notes.
+Pauses never count, and parts you skip aren't held against you. Only the melody inside the lyric lines is scored, so intros, solos and beats between lines never count against you.
 
-The reference melody is read from the separated vocal track and cached in the song's `melody.json`. Until a song is split with Demucs, it is guessed from the full mix and scores are rough.
+Pick a difficulty in **Mic & score**. The note bars in the pitch lane get thinner on harder levels, showing how close you must sing:
+
+| Level | Spot on within | Phrase starts within | Notes |
+|---|---|---|---|
+| Easy | 1 semitone | 0.25 s | Any key counts: sing the whole song lower or higher |
+| Medium | ½ semitone | 0.15 s | |
+| Hard | ⅓ semitone | 0.1 s | |
+| Expert | ⅙ semitone | 0.06 s | Pitch-perfect |
+
+While you sing, each lyric line gets a rating (Perfect, Great, Good, Miss), but the score stays secret until the end. Then comes the reveal: a drumroll, the three parts filling up, the number spinning to a stop, your grade (S ≥ 90, A ≥ 80, B ≥ 65, C ≥ 50, D) and confetti for the best results. Click or press any key to skip it. The best score (and its level) shows in the library. Raise *Delay correction* if your dots in the pitch lane trail the notes.
+
+The reference melody is read from the separated vocal track and cached in the song's `melody.json`.
+
+### Without Demucs
+
+Demucs gives clean stems and exact scoring. Without it:
+
+* **Web app:** when a song loads, the browser separates the vocals itself (a few seconds). It looks at each frequency and moment for sound that sits in the centre of the stereo mix, in the voice range, and is sustained like singing rather than short like a drum hit. That removes much more of the voice than a simple filter, and gives a usable melody, though echo and backing vocals can remain. Scores are approximate.
+* **Linux app:** a live centre-cut filter lowers the vocals, and the melody is guessed from the full mix, so scores are rough. The Omarchy installer sets up Demucs.
 
 ## Example: "Break of Dawn" (Michael Jackson)
 

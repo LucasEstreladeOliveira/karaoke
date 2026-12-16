@@ -8,6 +8,10 @@ export const WINDOW = 512;   // YIN integration window (32 ms)
 export const TAU_MIN = 16;   // 1000 Hz
 export const TAU_MAX = 229;  // ~70 Hz
 export const NEEDED = WINDOW + TAU_MAX; // samples per analysis
+// Bump when extraction changes, so melodies saved by an older version are redone.
+export const MELODY_ALGO = 2;
+// Human singing range kept in a reference melody (MIDI 43 = G2, 84 = C6).
+const VOICE_LO = 43, VOICE_HI = 84;
 
 const midiFromHz = (f) => 69 + 12 * Math.log2(f / 440);
 
@@ -69,9 +73,12 @@ export function yin(buf, offset = 0, { threshold = 0.15, gate = 0.01 } = {}) {
   if (tau > 1 && tau < TAU_MAX) {
     const a = c[tau - 1], b = c[tau], g = c[tau + 1];
     const den = a - 2 * b + g;
-    if (den !== 0) better = tau + (a - g) / (2 * den);
+    const shift = den !== 0 ? (a - g) / (2 * den) : 0;
+    // A flat or noisy dip can throw the fit far off (even to infinity): trust it only nearby.
+    if (Math.abs(shift) < 1) better = tau + shift;
   }
-  return midiFromHz(RATE / better);
+  const midi = midiFromHz(RATE / better);
+  return Number.isFinite(midi) ? midi : null;
 }
 
 /**
@@ -86,19 +93,38 @@ export function extractMelody(channels, rate, source = 'stems') {
   const x = resampleTo16k(mono, rate);
   const hop = Math.round(HOP * RATE);
   const frames = Math.floor(x.length / hop);
-  // Mixes are noisier: demand a clearer pitch and more level.
-  const opts = source === 'mix' ? { threshold: 0.1, gate: 0.02 } : { threshold: 0.15, gate: 0.01 };
+  // Mixes are noisier: demand a clearer pitch and more level. Browser-separated vocals carry some
+  // music too, so their pitch is less clean: accept it more readily (short blips are cleaned up).
+  const opts = { mix: { threshold: 0.1, gate: 0.02 }, split: { threshold: 0.2, gate: 0.008 } }[source] ?? { threshold: 0.15, gate: 0.01 };
   const raw = new Array(frames);
   for (let i = 0; i < frames; i++) {
     // Centre the analysis window on the frame time.
     const off = i * hop - (NEEDED >> 1);
-    raw[i] = off >= 0 ? yin(x, off, opts) : null;
+    const m = off >= 0 ? yin(x, off, opts) : null;
+    raw[i] = m != null && m >= VOICE_LO && m <= VOICE_HI ? m : null;
   }
-  return { version: 1, source, hop: HOP, f0: cleanMelody(raw).map((v) => (v == null ? 0 : Math.round(v * 100) / 100)) };
+  // Estimated vocals still carry drum hits: those are short, so demand longer notes (120 ms).
+  const minRun = source === 'stems' ? 4 : 6;
+  return { version: 1, algo: MELODY_ALGO, source, hop: HOP, f0: cleanMelody(raw, minRun).map((v) => (v == null ? 0 : Math.round(v * 100) / 100)) };
 }
 
-/** Median-smooth, fix lone octave jumps and drop blips shorter than 80 ms. */
-export function cleanMelody(raw) {
+/**
+ * Keep the melody only where lyrics are being sung. windows: [{ start, end }] in seconds.
+ * Whatever pitch is found between lines (intros, solos, beats) is not the singer's melody.
+ */
+export function gateMelody(f0, hop, windows, { before = 0.3, after = 0.5 } = {}) {
+  if (!windows.length) return f0;
+  const keep = new Uint8Array(f0.length);
+  for (const w of windows) {
+    const a = Math.max(0, Math.floor((w.start - before) / hop));
+    const b = Math.min(f0.length, Math.ceil((w.end + after) / hop));
+    for (let i = a; i < b; i++) keep[i] = 1;
+  }
+  return Array.from(f0, (v, i) => (keep[i] ? v : 0));
+}
+
+/** Median-smooth, fix lone octave jumps and drop blips shorter than minRun frames (80 ms). */
+export function cleanMelody(raw, minRun = 4) {
   const n = raw.length;
   const out = raw.slice();
   for (let i = 0; i < n; i++) {
@@ -108,8 +134,7 @@ export function cleanMelody(raw) {
     win.sort((a, b) => a - b);
     const med = win[win.length >> 1];
     let v = raw[i];
-    while (v - med > 9) v -= 12;
-    while (med - v > 9) v += 12;
+    if (Math.abs(v - med) > 9) v -= 12 * Math.round((v - med) / 12); // fix octave jumps
     out[i] = win.length >= 3 ? (v + med) / 2 : v;
   }
   let i = 0;
@@ -117,7 +142,7 @@ export function cleanMelody(raw) {
     if (out[i] == null) { i++; continue; }
     let j = i;
     while (j < n && out[j] != null) j++;
-    if (j - i < 4) for (let k = i; k < j; k++) out[k] = null;
+    if (j - i < minRun) for (let k = i; k < j; k++) out[k] = null;
     i = j;
   }
   return out;

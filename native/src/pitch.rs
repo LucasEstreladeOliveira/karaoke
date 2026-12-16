@@ -9,13 +9,23 @@ pub const WINDOW: usize = 512;
 pub const TAU_MIN: usize = 16; // 1000 Hz
 pub const TAU_MAX: usize = 229; // ~70 Hz
 pub const NEEDED: usize = WINDOW + TAU_MAX;
+/// Bump when extraction changes, so melodies saved by an older version are redone.
+pub const MELODY_ALGO: u32 = 2;
+/// Human singing range kept in a reference melody (MIDI 43 = G2, 84 = C6).
+const VOICE: std::ops::RangeInclusive<f32> = 43.0..=84.0;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Melody {
     pub version: u32,
+    #[serde(default = "algo_one")]
+    pub algo: u32,
     pub source: String, // "stems" (isolated vocals) or "mix" (rough estimate)
     pub hop: f64,
     pub f0: Vec<f32>, // MIDI note per frame, 0 = silence
+}
+
+fn algo_one() -> u32 {
+    1
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -91,27 +101,54 @@ pub fn yin(buf: &[f32], offset: usize, threshold: f32, gate: f32) -> Option<f32>
     if tau > 1 && tau < TAU_MAX {
         let (a, b, g) = (c[tau - 1] as f64, c[tau] as f64, c[tau + 1] as f64);
         let den = a - 2.0 * b + g;
-        if den != 0.0 {
-            better = tau as f64 + (a - g) / (2.0 * den);
+        let shift = if den != 0.0 { (a - g) / (2.0 * den) } else { 0.0 };
+        // A flat or noisy dip can throw the fit far off (even to infinity): trust it only nearby.
+        if shift.abs() < 1.0 {
+            better = tau as f64 + shift;
         }
     }
-    Some(midi_from_hz(RATE as f64 / better))
+    Some(midi_from_hz(RATE as f64 / better)).filter(|m| m.is_finite())
 }
 
 /// Reference melody from mono audio already at 16 kHz.
 pub fn extract_melody(x: &[f32], source: &str) -> Melody {
     let hop = (HOP * RATE as f64).round() as usize;
     let frames = x.len() / hop;
-    let (threshold, gate) = if source == "mix" { (0.1, 0.02) } else { (0.15, 0.01) };
+    let (threshold, gate) = match source {
+        "mix" => (0.1, 0.02),
+        "split" => (0.2, 0.008),
+        _ => (0.15, 0.01),
+    };
     let raw: Vec<Option<f32>> = (0..frames)
-        .map(|i| (i * hop).checked_sub(NEEDED / 2).and_then(|off| yin(x, off, threshold, gate)))
+        .map(|i| {
+            (i * hop).checked_sub(NEEDED / 2).and_then(|off| yin(x, off, threshold, gate)).filter(|m| VOICE.contains(m))
+        })
         .collect();
-    let f0 = clean_melody(&raw).into_iter().map(|v| v.map_or(0.0, |m| (m * 100.0).round() / 100.0)).collect();
-    Melody { version: 1, source: source.to_string(), hop: HOP, f0 }
+    // Estimated vocals still carry drum hits: those are short, so demand longer notes (120 ms).
+    let min_run = if source == "stems" { 4 } else { 6 };
+    let f0 = clean_melody(&raw, min_run).into_iter().map(|v| v.map_or(0.0, |m| (m * 100.0).round() / 100.0)).collect();
+    Melody { version: 1, algo: MELODY_ALGO, source: source.to_string(), hop: HOP, f0 }
 }
 
-/// Median-smooth, fix lone octave jumps and drop blips shorter than 80 ms.
-pub fn clean_melody(raw: &[Option<f32>]) -> Vec<Option<f32>> {
+/// Keep the melody only where lyrics are sung: windows are (start, end) in seconds. Pitch found
+/// between lines (intros, solos, beats) is not the singer's melody.
+pub fn gate_melody(f0: &[f32], hop: f64, windows: &[(f64, f64)]) -> Vec<f32> {
+    if windows.is_empty() {
+        return f0.to_vec();
+    }
+    let mut keep = vec![false; f0.len()];
+    for &(start, end) in windows {
+        let a = ((start - 0.3) / hop).floor().max(0.0) as usize;
+        let b = (((end + 0.5) / hop).ceil().max(0.0) as usize).min(f0.len());
+        for k in keep.iter_mut().take(b).skip(a) {
+            *k = true;
+        }
+    }
+    f0.iter().zip(keep).map(|(v, k)| if k { *v } else { 0.0 }).collect()
+}
+
+/// Median-smooth, fix lone octave jumps and drop blips shorter than `min_run` frames.
+pub fn clean_melody(raw: &[Option<f32>], min_run: usize) -> Vec<Option<f32>> {
     let n = raw.len();
     let mut out = raw.to_vec();
     for i in 0..n {
@@ -120,11 +157,8 @@ pub fn clean_melody(raw: &[Option<f32>]) -> Vec<Option<f32>> {
         win.sort_by(|a, b| a.partial_cmp(b).unwrap());
         let med = win[win.len() / 2];
         let mut v = v0;
-        while v - med > 9.0 {
-            v -= 12.0;
-        }
-        while med - v > 9.0 {
-            v += 12.0;
+        if (v - med).abs() > 9.0 {
+            v -= 12.0 * ((v - med) / 12.0).round(); // fix octave jumps
         }
         out[i] = Some(if win.len() >= 3 { (v + med) / 2.0 } else { v });
     }
@@ -138,7 +172,7 @@ pub fn clean_melody(raw: &[Option<f32>]) -> Vec<Option<f32>> {
         while j < n && out[j].is_some() {
             j += 1;
         }
-        if j - i < 4 {
+        if j - i < min_run {
             out[i..j].iter_mut().for_each(|v| *v = None);
         }
         i = j;
@@ -201,5 +235,13 @@ mod tests {
         let notes = notes_from_melody(&m.f0, m.hop);
         assert_eq!(notes.len(), 1);
         assert_eq!(notes[0].note, 64);
+    }
+
+    #[test]
+    fn gates_to_lyrics() {
+        let f0 = vec![50.0f32; 500];
+        let g = gate_melody(&f0, 0.02, &[(4.0, 6.0)]);
+        assert_eq!((g[100], g[250], g[400]), (0.0, 50.0, 0.0));
+        assert_eq!(gate_melody(&f0, 0.02, &[]), f0);
     }
 }

@@ -20,7 +20,8 @@ pub struct Settings {
     pub mic_monitor: bool,
     pub scoring: bool,
     pub lane: bool,
-    pub easy: bool,
+    /// Difficulty: easy, medium, hard or expert.
+    pub level: String,
     pub delay_ms: f32,
 }
 
@@ -40,7 +41,7 @@ impl Default for Settings {
             mic_monitor: false,
             scoring: true,
             lane: true,
-            easy: false,
+            level: "medium".into(),
             delay_ms: 0.0,
         }
     }

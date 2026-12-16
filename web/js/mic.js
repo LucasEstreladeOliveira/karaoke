@@ -18,7 +18,7 @@ export const SETUPS = {
 
 const DEFAULTS = {
   setup: 'computer', deviceId: '', enabled: false, monitor: false,
-  volume: 0.9, reverb: 0.25, scoring: true, easy: false, delayMs: 0, lane: true,
+  volume: 0.9, reverb: 0.25, scoring: true, level: 'medium', delayMs: 0, lane: true,
 };
 
 export class Mic {
@@ -39,6 +39,7 @@ export class Mic {
     this.input.connect(this.reverb).connect(this.wet).connect(this.out);
     this.out.connect(ctx.destination);
     this.settings = { ...DEFAULTS, ...load() };
+    if (this.settings.easy === true && !load().level) this.settings.level = 'easy'; // older setting
     this.level = 0;
     this._apply();
   }

@@ -1,7 +1,8 @@
 // Scoring: compares the singer's pitch with the reference melody, frame by frame.
-//   Pitch    65%  within half a semitone = full credit, fading to none at one semitone.
-//                 Any octave counts. Easy mode also forgives singing in another key.
-//   Timing   20%  phrase starts within 0.15 s = full credit, fading to none at 0.4 s.
+//   Pitch    65%  close enough to the reference note = full credit, fading to none further off.
+//                 Any octave counts. Easy also forgives singing the whole song in another key.
+//   Timing   20%  phrase starts close to the original = full credit, fading to none later.
+//   How close is "close" depends on the difficulty level (LEVELS).
 //   Coverage 15%  share of the sung part where you were singing at all.
 // Only parts of the song you actually played through are scored; pauses never count.
 // Mirrors native/src/score.rs.
@@ -12,15 +13,24 @@ const ONSET_WINDOW = 20;   // look ±400 ms for the singer's start
 
 export const RATINGS = ['Miss', 'Good', 'Great', 'Perfect'];
 
+// Pitch: full credit within `full` semitones, none beyond `zero`.
+// Timing: full credit for phrase starts within `onFull` seconds, none beyond `onZero`.
+export const LEVELS = {
+  easy:   { name: 'Easy',   full: 1.0,  zero: 2.0, onFull: 0.25, onZero: 0.6, anyKey: true },
+  medium: { name: 'Medium', full: 0.5,  zero: 1.0, onFull: 0.15, onZero: 0.4, anyKey: false },
+  hard:   { name: 'Hard',   full: 0.3,  zero: 0.7, onFull: 0.1,  onZero: 0.3, anyKey: false },
+  expert: { name: 'Expert', full: 0.15, zero: 0.4, onFull: 0.06, onZero: 0.2, anyKey: false },
+};
+
 /** Pitch credit for a sung note vs the reference, after octave folding. */
-export function pitchCredit(sung, ref, keyShift = 0) {
+export function pitchCredit(sung, ref, keyShift = 0, level = LEVELS.medium) {
   let d = (sung - keyShift - ref) % 12;
   if (d > 6) d -= 12;
   if (d < -6) d += 12;
   d = Math.abs(d);
-  if (d <= 0.5) return 1;
-  if (d >= 1) return 0;
-  return 2 * (1 - d);
+  if (d <= level.full) return 1;
+  if (d >= level.zero) return 0;
+  return (level.zero - d) / (level.zero - level.full);
 }
 
 export function grade(score) {
@@ -32,12 +42,13 @@ export class Scorer {
    * @param ref    array of MIDI notes per frame (0 = silence)
    * @param hop    seconds per frame
    * @param lines  [{ start, end }] lyric lines in song (audio) time, for per-line ratings
-   * @param easy   forgive singing the whole song in a different key
+   * @param level  'easy' | 'medium' | 'hard' | 'expert' (easy: true is the same as 'easy')
    */
-  constructor(ref, hop, lines = [], { easy = false } = {}) {
+  constructor(ref, hop, lines = [], { level = 'medium', easy = false } = {}) {
     this.ref = ref;
     this.hop = hop;
-    this.easy = easy;
+    this.level = LEVELS[easy ? 'easy' : level] ?? LEVELS.medium;
+    this.easy = this.level.anyKey;
     this.n = ref.length;
     this.sung = new Float32Array(this.n);     // 0 = not singing
     this.heard = new Uint8Array(this.n);      // 1 = playback passed this frame
@@ -88,7 +99,8 @@ export class Scorer {
         if (j > 0 && this.sung[j - 1] > 0 && k > -ONSET_WINDOW) continue;
         best = Math.min(best, Math.abs(k) * this.hop);
       }
-      o.credit = best <= 0.15 ? 1 : best >= 0.4 ? 0 : 1 - (best - 0.15) / 0.25;
+      const { onFull, onZero } = this.level;
+      o.credit = best <= onFull ? 1 : best >= onZero ? 0 : (onZero - best) / (onZero - onFull);
     }
     for (const l of this.lines) {
       if (l.rated || to < l.end + 0.1) continue;
@@ -110,7 +122,7 @@ export class Scorer {
     for (let i = a; i < b; i++) {
       if (!(this.ref[i] > 0) || !this.heard[i]) continue;
       count++;
-      if (this.sung[i] > 0) credit += pitchCredit(this.sung[i], this.ref[i], this.keyShift);
+      if (this.sung[i] > 0) credit += pitchCredit(this.sung[i], this.ref[i], this.keyShift, this.level);
     }
     if (count < 10) return null; // too little melody in this line to judge
     const accuracy = credit / count;
@@ -124,7 +136,7 @@ export class Scorer {
     for (let i = 0; i < this.n; i++) {
       if (!(this.ref[i] > 0) || !this.heard[i]) continue;
       frames++;
-      if (this.sung[i] > 0) { sung++; credit += pitchCredit(this.sung[i], this.ref[i], this.keyShift); }
+      if (this.sung[i] > 0) { sung++; credit += pitchCredit(this.sung[i], this.ref[i], this.keyShift, this.level); }
     }
     const done = this.onsets.filter((o) => o.done);
     const pitch = frames ? credit / frames : 0;

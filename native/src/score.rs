@@ -1,7 +1,8 @@
 //! Scoring. Mirrors web/js/score.js:
-//!   Pitch    65%  within half a semitone = full credit, fading to none at one semitone; any octave
-//!                 counts, and easy mode forgives singing the whole song in another key.
-//!   Timing   20%  phrase starts within 0.15 s = full credit, fading to none at 0.4 s.
+//!   Pitch    65%  close enough to the reference = full credit, fading to none further off; any
+//!                 octave counts, and Easy forgives singing the whole song in another key.
+//!   Timing   20%  phrase starts close to the original = full credit, fading to none later.
+//!   How close is "close" depends on the difficulty level (LEVELS).
 //!   Coverage 15%  share of the sung part where you were singing at all.
 //! Only parts of the song you played through are scored; pauses never count.
 
@@ -13,7 +14,36 @@ const ONSET_WINDOW: i64 = 20;
 
 pub const RATINGS: [&str; 4] = ["Miss", "Good", "Great", "Perfect"];
 
-pub fn pitch_credit(sung: f32, reference: f32, key_shift: f32) -> f64 {
+/// Pitch: full credit within `full` semitones, none beyond `zero`. Timing: full credit for phrase
+/// starts within `on_full` seconds, none beyond `on_zero`.
+#[derive(Debug, PartialEq)]
+pub struct Level {
+    pub key: &'static str,
+    pub name: &'static str,
+    pub full: f64,
+    pub zero: f64,
+    pub on_full: f64,
+    pub on_zero: f64,
+    pub any_key: bool,
+    pub hint: &'static str,
+}
+
+pub const LEVELS: [Level; 4] = [
+    Level { key: "easy", name: "Easy", full: 1.0, zero: 2.0, on_full: 0.25, on_zero: 0.6, any_key: true,
+        hint: "Within a semitone counts as spot on, relaxed timing, and you can sing in any key." },
+    Level { key: "medium", name: "Medium", full: 0.5, zero: 1.0, on_full: 0.15, on_zero: 0.4, any_key: false,
+        hint: "Within half a semitone counts as spot on." },
+    Level { key: "hard", name: "Hard", full: 0.3, zero: 0.7, on_full: 0.1, on_zero: 0.3, any_key: false,
+        hint: "Within a third of a semitone, and phrases must start on time." },
+    Level { key: "expert", name: "Expert", full: 0.15, zero: 0.4, on_full: 0.06, on_zero: 0.2, any_key: false,
+        hint: "Pitch-perfect: within a sixth of a semitone, with very tight timing." },
+];
+
+pub fn level(key: &str) -> &'static Level {
+    LEVELS.iter().find(|l| l.key == key).unwrap_or(&LEVELS[1])
+}
+
+pub fn pitch_credit(sung: f32, reference: f32, key_shift: f32, level: &Level) -> f64 {
     let mut d = (sung - key_shift - reference) % 12.0;
     if d > 6.0 {
         d -= 12.0;
@@ -22,12 +52,12 @@ pub fn pitch_credit(sung: f32, reference: f32, key_shift: f32) -> f64 {
         d += 12.0;
     }
     let d = d.abs() as f64;
-    if d <= 0.5 {
+    if d <= level.full {
         1.0
-    } else if d >= 1.0 {
+    } else if d >= level.zero {
         0.0
     } else {
-        2.0 * (1.0 - d)
+        (level.zero - d) / (level.zero - level.full)
     }
 }
 
@@ -90,6 +120,7 @@ pub struct Scorer {
     onsets: Vec<Onset>,
     diffs: Vec<f32>,
     easy: bool,
+    pub level: &'static Level,
     pub key_shift: f32,
     streak: u32,
     best_streak: u32,
@@ -97,7 +128,8 @@ pub struct Scorer {
 }
 
 impl Scorer {
-    pub fn new(reference: Vec<f32>, hop: f64, lines: Vec<LineWindow>, easy: bool) -> Self {
+    pub fn new(reference: Vec<f32>, hop: f64, lines: Vec<LineWindow>, level: &'static Level) -> Self {
+        let easy = level.any_key;
         let n = reference.len();
         let onsets = (1..n)
             .filter(|&i| reference[i] > 0.0 && (1..=ONSET_GAP).all(|k| i >= k && reference[i - k] <= 0.0))
@@ -112,6 +144,7 @@ impl Scorer {
             onsets,
             diffs: Vec::new(),
             easy,
+            level,
             key_shift: 0.0,
             streak: 0,
             best_streak: 0,
@@ -175,7 +208,8 @@ impl Scorer {
                 }
                 best = best.min(k.unsigned_abs() as f64 * self.hop);
             }
-            o.credit = if best <= 0.15 { 1.0 } else if best >= 0.4 { 0.0 } else { 1.0 - (best - 0.15) / 0.25 };
+            let (f, z) = (self.level.on_full, self.level.on_zero);
+            o.credit = if best <= f { 1.0 } else if best >= z { 0.0 } else { (z - best) / (z - f) };
         }
         let mut events = Vec::new();
         for idx in 0..self.lines.len() {
@@ -205,7 +239,7 @@ impl Scorer {
             }
             count += 1;
             if self.sung[i] > 0.0 {
-                credit += pitch_credit(self.sung[i], self.reference[i], self.key_shift);
+                credit += pitch_credit(self.sung[i], self.reference[i], self.key_shift, self.level);
             }
         }
         if count < 10 {
@@ -225,7 +259,7 @@ impl Scorer {
             frames += 1;
             if self.sung[i] > 0.0 {
                 sung += 1;
-                credit += pitch_credit(self.sung[i], self.reference[i], self.key_shift);
+                credit += pitch_credit(self.sung[i], self.reference[i], self.key_shift, self.level);
             }
         }
         let pitch = if frames > 0 { credit / frames as f64 } else { 0.0 };
@@ -281,11 +315,11 @@ mod tests {
     #[test]
     fn perfect_and_silent() {
         let (r, lines) = song();
-        let mut s = Scorer::new(r.clone(), 0.02, lines.clone(), false);
+        let mut s = Scorer::new(r.clone(), 0.02, lines.clone(), level("medium"));
         let ev = sing(&mut s, |i| (r[i] > 0.0).then(|| r[i] - 12.0));
         assert_eq!(s.result().score, 100);
         assert_eq!(ev.iter().map(|e| e.rating).collect::<Vec<_>>(), vec!["Perfect", "Perfect"]);
-        let mut q = Scorer::new(r.clone(), 0.02, lines, false);
+        let mut q = Scorer::new(r.clone(), 0.02, lines, level("medium"));
         sing(&mut q, |_| None);
         assert_eq!(q.result().score, 0);
     }
@@ -293,12 +327,12 @@ mod tests {
     #[test]
     fn late_and_easy_mode() {
         let (r, lines) = song();
-        let mut late = Scorer::new(r.clone(), 0.02, lines.clone(), false);
+        let mut late = Scorer::new(r.clone(), 0.02, lines.clone(), level("medium"));
         sing(&mut late, |i| (i >= 15 && r[i - 15] > 0.0).then(|| r[i - 15]));
         assert!(late.result().timing < 0.5);
-        let mut hard = Scorer::new(r.clone(), 0.02, lines.clone(), false);
+        let mut hard = Scorer::new(r.clone(), 0.02, lines.clone(), level("medium"));
         sing(&mut hard, |i| (r[i] > 0.0).then(|| r[i] + 4.0));
-        let mut easy = Scorer::new(r.clone(), 0.02, lines, true);
+        let mut easy = Scorer::new(r.clone(), 0.02, lines, level("easy"));
         sing(&mut easy, |i| (r[i] > 0.0).then(|| r[i] + 4.0));
         assert!(hard.result().score < 40);
         assert!(easy.result().score > 90, "{}", easy.result().score);
@@ -306,9 +340,13 @@ mod tests {
 
     #[test]
     fn credit_and_grades() {
-        assert_eq!(pitch_credit(48.0, 60.0, 0.0), 1.0);
-        assert_eq!(pitch_credit(61.0, 60.0, 0.0), 0.0);
-        assert!((pitch_credit(60.75, 60.0, 0.0) - 0.5).abs() < 1e-6);
+        let m = level("medium");
+        assert_eq!(pitch_credit(48.0, 60.0, 0.0, m), 1.0);
+        assert_eq!(pitch_credit(61.0, 60.0, 0.0, m), 0.0);
+        assert!((pitch_credit(60.75, 60.0, 0.0, m) - 0.5).abs() < 1e-6);
+        assert_eq!(pitch_credit(60.8, 60.0, 0.0, level("easy")), 1.0);
+        assert_eq!(pitch_credit(60.8, 60.0, 0.0, level("expert")), 0.0);
+        assert_eq!(level("nonsense").key, "medium");
         assert_eq!(grade(79), "B");
     }
 }

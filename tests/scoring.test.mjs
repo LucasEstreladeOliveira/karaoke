@@ -115,3 +115,43 @@ test('seeking past a section does not count it against you', () => {
   assert.equal(s.result().score, 100);
   assert.equal(grade(79), 'B');
 });
+
+test('yin never returns an infinite or runaway pitch', async () => {
+  const { yin, cleanMelody, NEEDED } = await import('../web/js/pitch.js');
+  // Noise and clicks used to send the parabolic refinement to infinity and hang cleanMelody.
+  let seed = 7;
+  const rnd = () => ((seed = (seed * 16807) % 2147483647) / 2147483647) - 0.5;
+  for (let k = 0; k < 400; k++) {
+    const x = new Float32Array(NEEDED).map((_, i) => (i % (17 + k % 50) === 0 ? 0.8 : 0) + 0.3 * rnd());
+    const m = yin(x, 0, { threshold: 0.3, gate: 0.001 });
+    assert.ok(m === null || Number.isFinite(m));
+  }
+  assert.deepEqual(cleanMelody([60, 60, 1e9, 60, 60]).map((v) => Number.isFinite(v)), [true, true, true, true, true]);
+});
+
+test('difficulty levels tighten pitch and timing', async () => {
+  const { pitchCredit, LEVELS, Scorer } = await import('../web/js/score.js');
+  assert.equal(pitchCredit(60.8, 60, 0, LEVELS.easy), 1);
+  assert.equal(pitchCredit(60.8, 60, 0, LEVELS.expert), 0);
+  assert.equal(pitchCredit(60.2, 60, 0, LEVELS.hard), 1);
+  assert.ok(pitchCredit(60.25, 60, 0, LEVELS.expert) < 1);
+  // The same slightly flat (0.4 semitone) performance scores lower as the level goes up.
+  const ref = new Array(300).fill(0).map((_, i) => (i >= 50 && i < 250 ? 64 : 0));
+  const scores = ['easy', 'medium', 'hard', 'expert'].map((level) => {
+    const s = new Scorer(ref, 0.02, [], { level });
+    for (let i = 0; i < 300; i++) { s.push(i * 0.02, ref[i] ? 63.6 : null); s.advance(i * 0.02, (i + 1) * 0.02); }
+    s.advance(6, 7);
+    return s.result().score;
+  });
+  assert.ok(scores[0] >= scores[1] && scores[1] > scores[2] && scores[2] > scores[3], scores.join(' '));
+});
+
+test('melody outside the lyric lines is ignored', async () => {
+  const { gateMelody } = await import('../web/js/pitch.js');
+  const f0 = new Array(500).fill(50); // a bass line the whole way through
+  const gated = gateMelody(f0, 0.02, [{ start: 4, end: 6 }]);
+  assert.equal(gated[100], 0);          // 2 s: before the line
+  assert.equal(gated[250], 50);         // 5 s: sung line
+  assert.equal(gated[400], 0);          // 8 s: after it
+  assert.deepEqual(gateMelody(f0, 0.02, []), f0); // no synced lyrics: keep everything
+});
