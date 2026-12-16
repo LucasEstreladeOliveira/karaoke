@@ -272,7 +272,7 @@ fn guess_title(stem: &str) -> (String, String) {
     }
 }
 
-fn now_iso() -> String {
+pub fn now_iso() -> String {
     // Minimal UTC ISO-8601 without a date crate.
     let secs = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
     let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));

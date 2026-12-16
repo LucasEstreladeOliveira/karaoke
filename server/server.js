@@ -203,6 +203,7 @@ async function separate(id) {
   await fsp.rename(path.join(stemBase, 'no_vocals.mp3'), path.join(dir, 'instrumental.mp3'));
   await fsp.rename(path.join(stemBase, 'vocals.mp3'), path.join(dir, 'vocals.mp3'));
   await fsp.rm(outRoot, { recursive: true, force: true });
+  await fsp.rm(path.join(dir, 'melody.json'), { force: true }); // re-extract from the clean vocals
   await setStems(id, { state: 'done', progress: 100, seconds: Math.round((Date.now() - started) / 1000) });
   console.log(`[separate ${id}] done in ${Math.round((Date.now() - started) / 1000)}s`);
 }
@@ -326,6 +327,11 @@ async function handleApi(req, res, url) {
       if (typeof body.artist === 'string') meta.artist = body.artist.trim().slice(0, 200);
       if (typeof body.offset === 'number' && Number.isFinite(body.offset)) meta.offset = Math.max(-30, Math.min(30, body.offset));
       if (typeof body.duration === 'number' && Number.isFinite(body.duration)) meta.duration = body.duration;
+      if (body.lastScore && typeof body.lastScore.score === 'number') {
+        const entry = { score: Math.max(0, Math.min(100, Math.round(body.lastScore.score))), grade: String(body.lastScore.grade || '').slice(0, 2), at: new Date().toISOString() };
+        meta.lastScore = entry;
+        if (!meta.bestScore || entry.score > meta.bestScore.score) meta.bestScore = entry;
+      }
       await writeMeta(meta);
       if (typeof body.lyrics === 'string') {
         await fsp.writeFile(path.join(songDir(id), 'lyrics.lrc'), body.lyrics.slice(0, 500_000));
@@ -350,6 +356,22 @@ async function handleApi(req, res, url) {
     await setStems(id, { state: 'queued', progress: 0, error: null });
     enqueue(id);
     return send(res, 202, { ok: true });
+  }
+
+  // /api/songs/:id/melody  (reference pitch track for scoring, shared with the Linux app)
+  if (parts[2] === 'melody') {
+    const file = path.join(songDir(id), 'melody.json');
+    if (req.method === 'GET') {
+      try { return send(res, 200, JSON.parse(await fsp.readFile(file, 'utf8'))); }
+      catch { return send(res, 404, { error: 'No melody yet' }); }
+    }
+    if (req.method === 'PUT') {
+      const body = await readJson(req, 20_000_000);
+      if (body.version !== 1 || !Array.isArray(body.f0) || typeof body.hop !== 'number') return send(res, 400, { error: 'Bad melody' });
+      await fsp.writeFile(file, JSON.stringify({ version: 1, source: body.source === 'mix' ? 'mix' : 'stems', hop: body.hop, f0: body.f0 }));
+      return send(res, 200, { ok: true });
+    }
+    return send(res, 405, { error: 'Method not allowed' });
   }
 
   // /api/songs/:id/audio/:which

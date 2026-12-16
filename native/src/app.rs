@@ -32,6 +32,20 @@ pub struct SingState {
     pub seek_drag: Option<f64>,
     pub mic_panel: bool,
     pub offset_changed: Option<Instant>,
+    // Scoring
+    pub melody: Option<crate::pitch::Melody>,
+    pub melody_rx: Option<Receiver<Result<crate::pitch::Melody, String>>>,
+    pub melody_note: String,
+    pub notes: Vec<crate::pitch::Note>,
+    pub lane_center: f32,
+    pub scorer: Option<crate::score::Scorer>,
+    pub last_song_t: Option<f64>,
+    pub mic_buf: Vec<f32>,
+    pub level: f32,
+    pub live: u32,
+    pub live_at: Instant,
+    pub pop: Option<(&'static str, u32, Instant)>,
+    pub card: Option<crate::ui_score::Card>,
 }
 
 pub struct EditState {
@@ -106,6 +120,7 @@ impl KaraokeApp {
         engine.set_music(settings.music);
         engine.set_mic_volume(settings.mic_volume);
         engine.set_mic_reverb(settings.mic_reverb);
+        engine.set_mic_monitor(settings.setup != "home" && settings.mic_monitor);
         let sep = Separator::start(lib.clone());
         let (import_tx, import_rx) = channel();
         let mut app = Self {
@@ -271,6 +286,19 @@ impl KaraokeApp {
                         seek_drag: None,
                         mic_panel: false,
                         offset_changed: None,
+                        melody: None,
+                        melody_rx: None,
+                        melody_note: String::new(),
+                        notes: Vec::new(),
+                        lane_center: 60.0,
+                        scorer: None,
+                        last_song_t: None,
+                        mic_buf: Vec::new(),
+                        level: 0.0,
+                        live: 0,
+                        live_at: Instant::now(),
+                        pop: None,
+                        card: None,
                     })
                 }
                 Err(e) => {

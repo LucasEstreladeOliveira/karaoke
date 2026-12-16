@@ -147,6 +147,7 @@ fn run(lib: &Library, id: &str, bin: Option<&str>, model: &str) -> Result<(), St
     std::fs::rename(stem_dir.join("no_vocals.mp3"), dir.join("instrumental.mp3")).map_err(|e| e.to_string())?;
     std::fs::rename(stem_dir.join("vocals.mp3"), dir.join("vocals.mp3")).map_err(|e| e.to_string())?;
     let _ = std::fs::remove_dir_all(&out_root);
+    let _ = std::fs::remove_file(dir.join("melody.json")); // re-extract from the clean vocals
     lib.update(id, |s| {
         s.stems.state = "done".into();
         s.stems.progress = Some(100);

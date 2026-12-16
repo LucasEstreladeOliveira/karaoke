@@ -56,17 +56,23 @@ impl KaraokeApp {
                     self.toast_err(format!("Microphone: {e}"));
                 }
             }
+            self.prepare_melody(s);
         }
+        self.tick_score(s);
 
         self.sing_keys(&ctx, s);
         if self.engine.take_ended() {
             s.last_activity = Instant::now();
+            self.finish_score(s);
+        }
+        if self.engine.is_playing() {
+            s.card = None;
         }
         let moved = ctx.input(|i| i.pointer.delta() != egui::Vec2::ZERO || i.pointer.any_down());
         if moved {
             s.last_activity = Instant::now();
         }
-        let awake = !self.engine.is_playing() || s.mic_panel || s.last_activity.elapsed() < Duration::from_secs(3);
+        let awake = (!self.engine.is_playing() || s.mic_panel || s.last_activity.elapsed() < Duration::from_secs(3)) && s.card.is_none();
         if !awake {
             ctx.set_cursor_icon(egui::CursorIcon::None);
         }
@@ -84,11 +90,14 @@ impl KaraokeApp {
             let time = ctx.input(|i| i.time);
             self.paint_background(&painter, rect, time);
             let pos = self.engine.position() + s.song.offset;
+            let lane_t = self.engine.position() - if self.scoring_active(s) { self.engine.input_latency() } else { 0.0 };
+            let lyric_rect = self.paint_lane(&painter, rect, s, lane_t);
             if s.lyrics.synced {
-                self.paint_synced(&painter, rect, s, pos);
+                self.paint_synced(&painter, lyric_rect, s, pos);
             } else {
-                self.paint_plain(&painter, rect, s, pos);
+                self.paint_plain(&painter, lyric_rect, s, pos);
             }
+            self.paint_score_overlays(&painter, rect, s);
             // Click on empty stage toggles playback, like a video player.
             let bg = ui.interact(rect, ui.scope_id().with("stage"), Sense::click());
             if bg.clicked() {
@@ -100,6 +109,7 @@ impl KaraokeApp {
             self.sing_top_bar(&ctx, s);
             self.sing_controls(&ctx, s);
         }
+        self.score_card(&ctx, s);
         ctx.request_repaint();
     }
 
@@ -130,6 +140,9 @@ impl KaraokeApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fs));
         } else if pressed(Key::Home) {
             self.engine.seek(0.0);
+            self.reset_score(s);
+        } else if pressed(Key::Escape) && s.card.is_some() {
+            s.card = None;
         } else if pressed(Key::Escape) {
             let fs = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
             if fs && !self.start_fullscreen {
@@ -197,7 +210,7 @@ impl KaraokeApp {
                     .show(ui, |ui| {
                         ui.set_width(w - 48.0);
                         if s.mic_panel {
-                            self.mic_panel(ui);
+                            self.mic_score_panel(ui, s);
                             ui.add_space(10.0);
                         }
                         // Seek row
@@ -260,9 +273,9 @@ impl KaraokeApp {
                                     ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fs));
                                 }
                                 let mic_label = if self.engine.mic_active() {
-                                    RichText::new("Mic ●").color(t.ok)
+                                    RichText::new("Mic & score ●").color(t.ok)
                                 } else {
-                                    RichText::new("Mic")
+                                    RichText::new("Mic & score")
                                 };
                                 if ui.button(mic_label).clicked() {
                                     s.mic_panel = !s.mic_panel;
@@ -284,74 +297,6 @@ impl KaraokeApp {
                         });
                     });
             });
-    }
-
-    fn mic_panel(&mut self, ui: &mut egui::Ui) {
-        let t = self.t.clone();
-        ui.label(
-            RichText::new(
-                "If your mics plug into the home theater, leave this off: its amplifier mixes them with no delay. \
-                 Use this only when the mic signal comes into the computer.",
-            )
-            .color(t.muted)
-            .size(13.0),
-        );
-        ui.horizontal(|ui| {
-            let current = self
-                .settings
-                .mic_device
-                .as_ref()
-                .and_then(|id| self.inputs.iter().find(|d| &d.id == id).map(|d| d.name.clone()))
-                .unwrap_or_else(|| "Default input".into());
-            let mut changed = false;
-            egui::ComboBox::from_id_salt("mic-dev").width(320.0).selected_text(current).show_ui(ui, |ui| {
-                if ui.selectable_label(self.settings.mic_device.is_none(), "Default input").clicked() {
-                    self.settings.mic_device = None;
-                    changed = true;
-                }
-                for d in &self.inputs {
-                    if ui.selectable_label(self.settings.mic_device.as_deref() == Some(&d.id), &d.name).clicked() {
-                        self.settings.mic_device = Some(d.id.clone());
-                        changed = true;
-                    }
-                }
-            });
-            let on = self.engine.mic_active();
-            if ui.button(if on { "Turn mic off" } else { "Turn mic on" }).clicked() || (changed && on) {
-                if on && !changed {
-                    self.engine.mic_disable();
-                    self.settings.mic_enabled = false;
-                } else {
-                    let dev = self.settings.mic_device.clone();
-                    match self.engine.mic_enable(dev.as_deref()) {
-                        Ok(_) => self.settings.mic_enabled = true,
-                        Err(e) => self.toast_err(format!("Microphone: {e}")),
-                    }
-                }
-                self.save_settings();
-            }
-            ui.add_space(16.0);
-            ui.label(RichText::new("Volume").color(t.muted));
-            if ui.add(egui::Slider::new(&mut self.settings.mic_volume, 0.0..=2.0).show_value(false)).changed() {
-                self.engine.set_mic_volume(self.settings.mic_volume);
-                self.settings.save();
-            }
-            ui.label(RichText::new("Echo").color(t.muted));
-            if ui.add(egui::Slider::new(&mut self.settings.mic_reverb, 0.0..=1.0).show_value(false)).changed() {
-                self.engine.set_mic_reverb(self.settings.mic_reverb);
-                self.settings.save();
-            }
-        });
-        if self.engine.mic_active() {
-            ui.label(
-                RichText::new(format!(
-                    "Output delay {:.0} ms. Above about 20 ms singers hear an echo; turn on Low-latency audio in Settings.",
-                    self.engine.latency_ms()
-                ))
-                .size(12.0)
-                .color(t.muted),
-            );
-        }
     }
 
     // ------------------------------------------------------------ painting

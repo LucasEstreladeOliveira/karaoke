@@ -1,0 +1,149 @@
+// Scoring: compares the singer's pitch with the reference melody, frame by frame.
+//   Pitch    65%  within half a semitone = full credit, fading to none at one semitone.
+//                 Any octave counts. Easy mode also forgives singing in another key.
+//   Timing   20%  phrase starts within 0.15 s = full credit, fading to none at 0.4 s.
+//   Coverage 15%  share of the sung part where you were singing at all.
+// Only parts of the song you actually played through are scored; pauses never count.
+// Mirrors native/src/score.rs.
+
+const W_PITCH = 0.65, W_TIMING = 0.2, W_COVER = 0.15;
+const ONSET_GAP = 8;       // frames of silence before a phrase start (160 ms)
+const ONSET_WINDOW = 20;   // look ±400 ms for the singer's start
+
+export const RATINGS = ['Miss', 'Good', 'Great', 'Perfect'];
+
+/** Pitch credit for a sung note vs the reference, after octave folding. */
+export function pitchCredit(sung, ref, keyShift = 0) {
+  let d = (sung - keyShift - ref) % 12;
+  if (d > 6) d -= 12;
+  if (d < -6) d += 12;
+  d = Math.abs(d);
+  if (d <= 0.5) return 1;
+  if (d >= 1) return 0;
+  return 2 * (1 - d);
+}
+
+export function grade(score) {
+  return score >= 90 ? 'S' : score >= 80 ? 'A' : score >= 65 ? 'B' : score >= 50 ? 'C' : 'D';
+}
+
+export class Scorer {
+  /**
+   * @param ref    array of MIDI notes per frame (0 = silence)
+   * @param hop    seconds per frame
+   * @param lines  [{ start, end }] lyric lines in song (audio) time, for per-line ratings
+   * @param easy   forgive singing the whole song in a different key
+   */
+  constructor(ref, hop, lines = [], { easy = false } = {}) {
+    this.ref = ref;
+    this.hop = hop;
+    this.easy = easy;
+    this.n = ref.length;
+    this.sung = new Float32Array(this.n);     // 0 = not singing
+    this.heard = new Uint8Array(this.n);      // 1 = playback passed this frame
+    this.lines = lines.map((l, i) => ({ ...l, i, rated: false }));
+    this.onsets = [];
+    for (let i = 1; i < this.n; i++) {
+      if (!(ref[i] > 0)) continue;
+      let quiet = true;
+      for (let k = 1; k <= ONSET_GAP; k++) if (i - k < 0 || ref[i - k] > 0) { quiet = false; break; }
+      if (quiet) this.onsets.push({ i, done: false, credit: 0 });
+    }
+    this.diffs = [];   // folded pitch differences, for easy-mode key detection
+    this.keyShift = 0;
+    this.streak = 0;
+    this.bestStreak = 0;
+    this.lineResults = [];
+  }
+
+  /** Record what the singer was doing at song time t (midi or null). */
+  push(t, midi) {
+    const i = Math.round(t / this.hop);
+    if (i < 0 || i >= this.n) return;
+    this.sung[i] = midi ?? 0;
+    if (midi != null && this.ref[i] > 0) {
+      let d = (midi - this.ref[i]) % 12;
+      if (d > 6) d -= 12;
+      if (d < -6) d += 12;
+      this.diffs.push(d);
+      if (this.easy && this.diffs.length % 25 === 0) this.keyShift = median(this.diffs.slice(-1500));
+    }
+  }
+
+  /** Mark playback as having passed [from, to) and settle lines and phrase starts behind `to`. */
+  advance(from, to) {
+    const a = Math.max(0, Math.round(from / this.hop));
+    const b = Math.min(this.n, Math.round(to / this.hop));
+    if (b - a > 0 && b - a < 50) for (let i = a; i < b; i++) this.heard[i] = 1; // ignore seeks
+    const events = [];
+    const now = b;
+    for (const o of this.onsets) {
+      if (o.done || now < o.i + ONSET_WINDOW || !this.heard[o.i]) continue;
+      o.done = true;
+      let best = Infinity;
+      for (let k = -ONSET_WINDOW; k <= ONSET_WINDOW; k++) {
+        const j = o.i + k;
+        if (j < 0 || j >= this.n || !(this.sung[j] > 0)) continue;
+        // first frame of a sung phrase near the reference start
+        if (j > 0 && this.sung[j - 1] > 0 && k > -ONSET_WINDOW) continue;
+        best = Math.min(best, Math.abs(k) * this.hop);
+      }
+      o.credit = best <= 0.15 ? 1 : best >= 0.4 ? 0 : 1 - (best - 0.15) / 0.25;
+    }
+    for (const l of this.lines) {
+      if (l.rated || to < l.end + 0.1) continue;
+      l.rated = true;
+      const r = this._rate(l.start, l.end);
+      if (!r) continue;
+      this.lineResults.push({ index: l.i, ...r });
+      this.streak = r.rating >= 2 ? this.streak + 1 : 0;
+      this.bestStreak = Math.max(this.bestStreak, this.streak);
+      events.push({ index: l.i, rating: RATINGS[r.rating], accuracy: r.accuracy, streak: this.streak });
+    }
+    return events;
+  }
+
+  _rate(start, end) {
+    const a = Math.max(0, Math.floor(start / this.hop));
+    const b = Math.min(this.n, Math.ceil(end / this.hop));
+    let count = 0, credit = 0;
+    for (let i = a; i < b; i++) {
+      if (!(this.ref[i] > 0) || !this.heard[i]) continue;
+      count++;
+      if (this.sung[i] > 0) credit += pitchCredit(this.sung[i], this.ref[i], this.keyShift);
+    }
+    if (count < 10) return null; // too little melody in this line to judge
+    const accuracy = credit / count;
+    const rating = accuracy >= 0.85 ? 3 : accuracy >= 0.65 ? 2 : accuracy >= 0.4 ? 1 : 0;
+    return { accuracy, rating };
+  }
+
+  /** Score so far (or final): { score, grade, pitch, timing, coverage, frames } — parts 0..1. */
+  result() {
+    let frames = 0, credit = 0, sung = 0;
+    for (let i = 0; i < this.n; i++) {
+      if (!(this.ref[i] > 0) || !this.heard[i]) continue;
+      frames++;
+      if (this.sung[i] > 0) { sung++; credit += pitchCredit(this.sung[i], this.ref[i], this.keyShift); }
+    }
+    const done = this.onsets.filter((o) => o.done);
+    const pitch = frames ? credit / frames : 0;
+    const coverage = frames ? sung / frames : 0;
+    const timing = done.length ? done.reduce((s, o) => s + o.credit, 0) / done.length : coverage;
+    const score = Math.round(100 * (W_PITCH * pitch + W_TIMING * timing + W_COVER * coverage));
+    const lines = [...this.lineResults].sort((x, y) => y.accuracy - x.accuracy);
+    return {
+      score, grade: grade(score), pitch, timing, coverage, frames,
+      keyShift: this.easy ? Math.round(this.keyShift) : 0,
+      bestStreak: this.bestStreak,
+      bestLine: lines[0] ?? null,
+      worstLine: lines.length > 1 ? lines[lines.length - 1] : null,
+    };
+  }
+}
+
+function median(a) {
+  if (!a.length) return 0;
+  const s = [...a].sort((x, y) => x - y);
+  return s[s.length >> 1];
+}

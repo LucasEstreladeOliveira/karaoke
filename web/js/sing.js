@@ -1,9 +1,15 @@
-// Sing view: full-screen lyrics, transport, guide-vocal and music levels, lyric offset, mic.
+// Sing view: full-screen lyrics, transport, guide-vocal and music levels, lyric offset,
+// microphone setup and scoring.
 
 import { api, esc, fmtTime, toast, prefs } from './api.js';
 import { parseLrc } from './lrc.js';
-import { Stage } from './stage.js';
-import { Mic } from './mic.js';
+import { Stage, lineEnd } from './stage.js';
+import { Mic, SETUPS } from './mic.js';
+import { Scorer, pitchCredit } from './score.js';
+import { notesFromMelody } from './pitch.js';
+
+const LANE_PAST = 2.5;    // seconds of history in the pitch lane
+const LANE_FUTURE = 4;    // seconds of upcoming notes
 
 export class SingView {
   constructor(root, engine) {
@@ -14,17 +20,25 @@ export class SingView {
     this.raf = 0;
     this.idleTimer = 0;
     this.saveTimer = 0;
+    this.melody = null;
+    this.notes = [];
+    this.scorer = null;
+    this.lastSongT = null;
 
     root.innerHTML = `
       <div class="sing-bg" aria-hidden="true"></div>
+      <div class="stage"></div>
+      <canvas class="lane" aria-hidden="true"></canvas>
+      <div class="live-score" hidden><span>Score</span><b>0</b></div>
+      <div class="rating-pop" aria-live="polite"></div>
       <div class="sing-top">
         <button class="btn icon back" title="Back to library (Esc)" aria-label="Back to library">←</button>
         <div class="now"><b class="now-title"></b><span class="now-artist"></span></div>
         <span class="mode-tag"></span>
         <button class="btn ghost to-edit">Edit lyrics</button>
       </div>
-      <div class="stage"></div>
       <div class="loading"><div class="loading-box"><p>Loading song…</p><progress max="1" value="0"></progress></div></div>
+      <div class="score-card" hidden></div>
       <div class="sing-bottom">
         <div class="seekrow">
           <span class="t-cur">0:00</span>
@@ -49,25 +63,49 @@ export class SingView {
             <output class="off-out">0.0s</output>
             <button class="btn ghost off-later" title="Show lyrics later ( ] )">later</button>
           </div>
-          <button class="btn ghost mic-btn" aria-expanded="false">Mic</button>
+          <button class="btn ghost mic-btn" aria-expanded="false">Mic &amp; score</button>
           <button class="btn icon fs" title="Full screen (F)" aria-label="Full screen">⛶</button>
         </div>
         <div class="mic-panel" hidden>
-          <p class="hint">If your mics plug into the home theater, leave this off: the amplifier mixes them with no delay.
-          Use this only when the mic signal comes into the computer.</p>
+          <div class="setup-pick" role="radiogroup" aria-label="Audio setup">
+            <button class="setup-opt" data-setup="home" role="radio">
+              <b>Home theater</b>
+              <span>Mics plug into the home theater. Its mic out goes to the computer for scoring.</span>
+            </button>
+            <button class="setup-opt" data-setup="computer" role="radio">
+              <b>This computer</b>
+              <span>No home theater: a USB mic into the computer, music on its speakers or headphones.</span>
+            </button>
+          </div>
           <div class="mic-row">
             <select class="mic-dev" aria-label="Microphone input"></select>
             <button class="btn mic-toggle">Turn mic on</button>
+            <div class="meter" title="Input level"><i></i></div>
           </div>
-          <label class="slider"><span>Mic volume</span><input class="mic-vol" type="range" min="0" max="2" step="0.01"></label>
-          <label class="slider"><span>Echo</span><input class="mic-rev" type="range" min="0" max="1" step="0.01"></label>
-          <p class="mic-lat"></p>
+          <p class="hint setup-hint"></p>
+          <div class="mic-opts">
+            <label class="check"><input type="checkbox" class="opt-scoring"> Score my singing</label>
+            <label class="check"><input type="checkbox" class="opt-lane"> Show the pitch lane</label>
+            <label class="check" title="Sing the whole song lower or higher and still score: only the shape of the melody counts"><input type="checkbox" class="opt-easy"> Easy mode (any key)</label>
+            <label class="check opt-monitor-wrap"><input type="checkbox" class="opt-monitor"> Hear my voice through the speakers</label>
+          </div>
+          <div class="monitor-opts">
+            <label class="slider"><span>Mic volume</span><input class="mic-vol" type="range" min="0" max="2" step="0.01"></label>
+            <label class="slider"><span>Echo</span><input class="mic-rev" type="range" min="0" max="1" step="0.01"></label>
+          </div>
+          <label class="slider" title="If your notes show up late in the pitch lane, raise this (sound systems with their own delay need it)">
+            <span>Delay correction</span>
+            <input class="opt-delay" type="range" min="0" max="400" step="10">
+            <output class="opt-delay-out"></output>
+          </label>
+          <p class="hint melody-note"></p>
         </div>
       </div>`;
 
     const $ = (s) => root.querySelector(s);
     this.$ = $;
     this.stage = new Stage($('.stage'));
+    this.lane = $('.lane');
 
     $('.back').onclick = () => { location.hash = '#/'; };
     $('.to-edit').onclick = () => { location.hash = `#/edit/${this.song.id}`; };
@@ -88,27 +126,54 @@ export class SingView {
     $('.off-earlier').onclick = () => this.nudgeOffset(0.1);
     $('.off-later').onclick = () => this.nudgeOffset(-0.1);
 
+    // Mic & score panel
     $('.mic-btn').onclick = () => this.toggleMicPanel();
     $('.mic-toggle').onclick = () => this.toggleMic();
-    $('.mic-dev').onchange = (e) => { if (this.mic.stream) this.toggleMic(e.target.value); };
-    $('.mic-vol').value = this.mic.volume;
-    $('.mic-vol').oninput = (e) => { this.mic.volume = Number(e.target.value); };
-    $('.mic-rev').value = this.mic.reverbMix;
-    $('.mic-rev').oninput = (e) => { this.mic.reverbMix = Number(e.target.value); };
+    $('.mic-dev').onchange = (e) => { if (this.mic.on) this.toggleMic(e.target.value); else this.mic.set('deviceId', e.target.value); };
+    root.querySelectorAll('.setup-opt').forEach((b) => {
+      b.onclick = async () => {
+        try { await this.mic.setSetup(b.dataset.setup); } catch (err) { toast(`Microphone: ${err.message}`, 'error'); }
+        this.paintMicPanel();
+      };
+    });
+    const bind = (sel, key, after) => {
+      const el = $(sel);
+      el.onchange = () => { this.mic.set(key, el.type === 'checkbox' ? el.checked : Number(el.value)); after?.(); this.paintMicPanel(); };
+    };
+    bind('.opt-scoring', 'scoring', () => this.resetScore());
+    bind('.opt-lane', 'lane');
+    bind('.opt-easy', 'easy', () => this.resetScore());
+    bind('.opt-monitor', 'monitor');
+    $('.mic-vol').oninput = (e) => this.mic.set('volume', Number(e.target.value));
+    $('.mic-rev').oninput = (e) => this.mic.set('reverb', Number(e.target.value));
+    $('.opt-delay').oninput = (e) => { this.mic.set('delayMs', Number(e.target.value)); this.paintMicPanel(); };
+
+    $('.score-card').addEventListener('click', (e) => {
+      const act = e.target.closest('[data-act]')?.dataset.act;
+      if (act === 'again') { this.hideScoreCard(); this.resetScore(); engine.seek(0); engine.play(); }
+      if (act === 'library') location.hash = '#/';
+      if (act === 'close') this.hideScoreCard();
+    });
 
     engine.addEventListener('statechange', () => this.paintPlay());
-    engine.addEventListener('ended', () => { this.root.classList.add('ended'); this.wake(); });
+    engine.addEventListener('ended', () => { this.root.classList.add('ended'); this.finishScore(); this.wake(); });
 
     this.onKey = (e) => this.key(e);
     this.onMove = () => this.wake();
+    this.onResize = () => this.sizeLane();
     this.paintLevels();
   }
 
   async show(id) {
     this.root.classList.remove('ended');
+    this.hideScoreCard();
     this.$('.loading').classList.add('on');
     document.addEventListener('keydown', this.onKey);
     document.addEventListener('pointermove', this.onMove);
+    window.addEventListener('resize', this.onResize);
+    this.melody = null;
+    this.notes = [];
+    this.scorer = null;
     try {
       this.song = await api.song(id);
     } catch (e) {
@@ -120,8 +185,8 @@ export class SingView {
     this.$('.now-title').textContent = s.title;
     this.$('.now-artist').textContent = s.artist ? ` · ${s.artist}` : '';
     document.title = `${s.title} · Karaoke`;
-    const parsed = parseLrc(s.lyrics);
-    this.stage.setLyrics(parsed, { title: s.title, artist: s.artist });
+    this.parsed = parseLrc(s.lyrics);
+    this.stage.setLyrics(this.parsed, { title: s.title, artist: s.artist });
     this.paintOffset();
 
     try {
@@ -144,22 +209,230 @@ export class SingView {
     this.$('.seek').max = this.engine.duration;
     this.$('.t-dur').textContent = fmtTime(this.engine.duration);
     this.$('.loading').classList.remove('on');
+    this.sizeLane();
     this.paintPlay();
     this.loop();
     if (this.mic.settings.enabled) this.toggleMic(this.mic.settings.deviceId, true);
+    this.paintMicPanel();
     this.wake();
+    this.prepareMelody(s.id);
   }
 
   hide() {
     cancelAnimationFrame(this.raf);
     this.engine.stop();
     this.mic.disable(false);
+    this.melodyWorker?.terminate();
+    this.melodyWorker = null;
     document.removeEventListener('keydown', this.onKey);
     document.removeEventListener('pointermove', this.onMove);
+    window.removeEventListener('resize', this.onResize);
     clearTimeout(this.idleTimer);
     this.flushOffset();
     document.title = 'Karaoke';
   }
+
+  // ------------------------------------------------------------ melody & scoring
+
+  /** Load the reference melody, or extract it (once) from the vocals or the mix. */
+  async prepareMelody(id) {
+    const wantStems = this.engine.mode === 'stems';
+    const saved = await api.melody(id).catch(() => null);
+    if (this.song?.id !== id) return;
+    if (saved && (saved.source === 'stems' || !wantStems)) return this.useMelody(saved);
+
+    this.melodyNote('Preparing scoring: finding the melody…');
+    const buf = wantStems ? this.engine.buffers.voc : this.engine.buffers.orig;
+    const channels = [];
+    for (let c = 0; c < Math.min(2, buf.numberOfChannels); c++) channels.push(buf.getChannelData(c).slice());
+    this.melodyWorker?.terminate();
+    const worker = new Worker(new URL('./melody-worker.js', import.meta.url), { type: 'module' });
+    this.melodyWorker = worker;
+    worker.onmessage = (e) => {
+      worker.terminate();
+      if (this.melodyWorker !== worker || this.song?.id !== id) return;
+      this.melodyWorker = null;
+      if (!e.data.ok) { this.melodyNote(`Scoring unavailable: ${e.data.error}`); return; }
+      api.saveMelody(id, e.data.melody).catch(() => {});
+      this.useMelody(e.data.melody);
+    };
+    worker.postMessage({ channels, rate: buf.sampleRate, source: wantStems ? 'stems' : 'mix' }, channels.map((c) => c.buffer));
+  }
+
+  useMelody(m) {
+    this.melody = m;
+    this.notes = notesFromMelody(m.f0, m.hop);
+    const voiced = this.notes.map((n) => n.note).sort((a, b) => a - b);
+    this.laneCenter = voiced.length ? voiced[voiced.length >> 1] : 60;
+    if (!voiced.length) this.melodyNote('No singing found in this song, so there is nothing to score.');
+    else if (m.source === 'mix') this.melodyNote('Scores are rough for this song: the melody was guessed from the full mix. Split it with Demucs for accurate scoring.');
+    else this.melodyNote('');
+    this.resetScore();
+  }
+
+  melodyNote(text) {
+    this.$('.melody-note').textContent = text;
+  }
+
+  get scoringActive() {
+    return !!(this.mic.on && this.mic.settings.scoring && this.melody && this.notes.length);
+  }
+
+  resetScore() {
+    this.lastSongT = null;
+    this.scorer = null;
+    if (!this.melody || !this.notes.length) return;
+    const off = this.song.offset || 0;
+    const lines = this.parsed.synced
+      ? this.parsed.lines.map((l, i) => (l.text ? { start: l.time - off, end: lineEnd(this.parsed.lines, i) - off } : null))
+      : [];
+    this.lineIndex = [];
+    const kept = [];
+    lines.forEach((l, i) => { if (l) { kept.push(l); this.lineIndex.push(i); } });
+    this.scorer = new Scorer(this.melody.f0, this.melody.hop, kept, { easy: this.mic.settings.easy });
+    this.$('.live-score b').textContent = '0';
+  }
+
+  tickScore(t) {
+    const active = this.scoringActive && this.scorer && this.engine.playing;
+    this.$('.live-score').hidden = !(this.scoringActive && this.scorer);
+    const panelOpen = !this.$('.mic-panel').hidden;
+    if (!active) {
+      this.lastSongT = null;
+      if (panelOpen && this.mic.on) { this.mic.readPitch(); this.paintMeter(); }
+      return;
+    }
+    const midi = this.mic.readPitch();
+    if (panelOpen) this.paintMeter();
+    const songT = t - this.mic.scoreDelay;
+    this.scorer.push(songT, midi);
+    if (this.lastSongT != null) {
+      for (const ev of this.scorer.advance(this.lastSongT, songT)) this.popRating(ev);
+    }
+    this.lastSongT = songT;
+    if (!this.lastScorePaint || performance.now() - this.lastScorePaint > 400) {
+      this.lastScorePaint = performance.now();
+      this.$('.live-score b').textContent = String(this.scorer.result().score);
+    }
+  }
+
+  popRating(ev) {
+    const el = this.$('.rating-pop');
+    el.className = `rating-pop show r-${ev.rating.toLowerCase()}`;
+    el.innerHTML = `${esc(ev.rating)}${ev.streak >= 3 ? `<small>×${ev.streak}</small>` : ''}`;
+    void el.offsetWidth; // restart the animation
+    el.classList.add('anim');
+    clearTimeout(this.popTimer);
+    this.popTimer = setTimeout(() => { el.className = 'rating-pop'; }, 1400);
+  }
+
+  finishScore() {
+    if (!this.scorer || !this.scoringActive) return;
+    this.scorer.advance(this.lastSongT ?? 0, this.engine.duration + 1);
+    const r = this.scorer.result();
+    this.lastSongT = null;
+    if (r.frames < 100) return; // under ~2 s of melody heard: not worth a card
+    const prevBest = this.song.bestScore?.score ?? null;
+    api.update(this.song.id, { lastScore: { score: r.score, grade: r.grade } })
+      .then((u) => { this.song.bestScore = u.bestScore; })
+      .catch(() => {});
+    const lineText = (res) => {
+      if (!res) return '';
+      const l = this.parsed.lines[this.lineIndex[res.index]];
+      return l ? esc(l.text) : '';
+    };
+    const pct = (x) => `${Math.round(x * 100)}%`;
+    const bar = (label, x, weight) => `
+      <div class="sc-bar"><span>${label} <small>${weight}</small></span><div><i style="width:${pct(x)}"></i></div><b>${pct(x)}</b></div>`;
+    const card = this.$('.score-card');
+    card.innerHTML = `
+      <div class="sc-box">
+        <p class="sc-song">${esc(this.song.title)}</p>
+        <div class="sc-main"><span class="sc-grade g-${r.grade}">${r.grade}</span><span class="sc-score">${r.score}</span></div>
+        ${prevBest == null || r.score > prevBest ? '<p class="sc-best">New best!</p>' : `<p class="sc-prev">Best ${prevBest}</p>`}
+        ${bar('Pitch', r.pitch, '65%')}
+        ${bar('Timing', r.timing, '20%')}
+        ${bar('Coverage', r.coverage, '15%')}
+        <p class="sc-facts">
+          ${r.bestStreak >= 2 ? `Longest streak: ${r.bestStreak} lines` : ''}
+          ${r.keyShift ? ` · Sung ${Math.abs(r.keyShift)} semitone${Math.abs(r.keyShift) > 1 ? 's' : ''} ${r.keyShift > 0 ? 'higher' : 'lower'}` : ''}
+        </p>
+        ${r.bestLine ? `<p class="sc-line"><span>Best line</span>${lineText(r.bestLine)}</p>` : ''}
+        ${r.worstLine ? `<p class="sc-line"><span>Practise</span>${lineText(r.worstLine)}</p>` : ''}
+        ${this.melody.source === 'mix' ? '<p class="hint">Rough score: this song has not been split with Demucs yet.</p>' : ''}
+        <div class="sc-actions">
+          <button class="btn primary" data-act="again">Sing again</button>
+          <button class="btn" data-act="library">Library</button>
+          <button class="btn ghost" data-act="close">Close</button>
+        </div>
+      </div>`;
+    card.hidden = false;
+  }
+
+  hideScoreCard() { this.$('.score-card').hidden = true; }
+
+  // ------------------------------------------------------------ pitch lane
+
+  sizeLane() {
+    const c = this.lane;
+    const dpr = window.devicePixelRatio || 1;
+    const w = c.clientWidth, h = c.clientHeight;
+    if (!w || !h) return;
+    c.width = Math.round(w * dpr);
+    c.height = Math.round(h * dpr);
+    this.laneCtx = c.getContext('2d');
+    this.laneCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+
+  drawLane(t) {
+    const show = this.scoringActive && this.mic.settings.lane;
+    this.lane.hidden = !show;
+    this.root.classList.toggle('with-lane', show);
+    if (!show || !this.laneCtx) return;
+    const g = this.laneCtx;
+    const w = this.lane.clientWidth, h = this.lane.clientHeight;
+    g.clearRect(0, 0, w, h);
+    const span = LANE_PAST + LANE_FUTURE;
+    const x0 = t - LANE_PAST;
+    const X = (time) => ((time - x0) / span) * w;
+    const range = 12; // semitones visible above and below the song's middle note
+    const Y = (note) => h / 2 - ((note - this.laneCenter) / range) * (h / 2 - 8);
+    const css = getComputedStyle(document.documentElement);
+    const accent = css.getPropertyValue('--accent').trim() || '#ffc94a';
+
+    // Reference notes
+    for (const n of this.notes) {
+      if (n.end < x0 || n.start > x0 + span) continue;
+      const y = Y(n.note);
+      g.fillStyle = n.start < t ? 'rgba(255,255,255,0.32)' : 'rgba(255,255,255,0.18)';
+      roundRect(g, X(n.start), y - 5, Math.max(4, X(n.end) - X(n.start)), 10, 5);
+    }
+    // Singer's trail, folded to the octave of the reference
+    const s = this.scorer;
+    if (s) {
+      const hop = this.melody.hop;
+      const a = Math.max(0, Math.floor(x0 / hop));
+      const b = Math.min(s.n - 1, Math.floor((this.lastSongT ?? t) / hop));
+      for (let i = a; i <= b; i++) {
+        const v = s.sung[i];
+        if (!(v > 0)) continue;
+        const target = s.ref[i] > 0 ? s.ref[i] : this.laneCenter;
+        let f = v - s.keyShift;
+        while (f - target > 6) f -= 12;
+        while (target - f > 6) f += 12;
+        const good = s.ref[i] > 0 && pitchCredit(v, s.ref[i], s.keyShift) >= 0.5;
+        g.fillStyle = good ? accent : 'rgba(255,120,120,0.85)';
+        g.beginPath();
+        g.arc(X(i * hop), Y(f), 3.2, 0, Math.PI * 2);
+        g.fill();
+      }
+    }
+    // Playhead
+    g.fillStyle = 'rgba(255,255,255,0.5)';
+    g.fillRect(X(t) - 1, 6, 2, h - 12);
+  }
+
+  // ------------------------------------------------------------ loop & controls
 
   loop() {
     cancelAnimationFrame(this.raf);
@@ -170,6 +443,8 @@ export class SingView {
         this.$('.seek').value = t;
         this.$('.t-cur').textContent = fmtTime(t);
       }
+      this.tickScore(t);
+      this.drawLane(t - (this.scoringActive ? this.mic.scoreDelay : 0));
       this.raf = requestAnimationFrame(tick);
     };
     tick();
@@ -192,7 +467,7 @@ export class SingView {
     b.textContent = this.engine.playing ? '❚❚' : '▶';
     b.setAttribute('aria-label', this.engine.playing ? 'Pause (Space)' : 'Play (Space)');
     this.root.classList.toggle('playing', this.engine.playing);
-    if (this.engine.playing) this.root.classList.remove('ended');
+    if (this.engine.playing) { this.root.classList.remove('ended'); this.hideScoreCard(); }
     this.wake();
   }
 
@@ -217,7 +492,37 @@ export class SingView {
     const panel = this.$('.mic-panel');
     panel.hidden = !panel.hidden;
     this.$('.mic-btn').setAttribute('aria-expanded', String(!panel.hidden));
-    if (!panel.hidden) await this.fillDevices();
+    if (!panel.hidden) { await this.fillDevices(); this.paintMicPanel(); }
+  }
+
+  paintMicPanel() {
+    const s = this.mic.settings;
+    const home = s.setup === 'home';
+    this.root.querySelectorAll('.setup-opt').forEach((b) => {
+      const on = b.dataset.setup === s.setup;
+      b.classList.toggle('on', on);
+      b.setAttribute('aria-checked', String(on));
+    });
+    this.$('.setup-hint').textContent = home
+      ? 'Pick the input the home theater\'s mic out is connected to (for example a USB audio interface). You already hear yourself through the amplifier, so the computer only listens.'
+      : 'Pick your USB mic. Music from the speakers is filtered out of the mic. With headphones you can also hear yourself with echo.';
+    this.$('.opt-scoring').checked = s.scoring;
+    this.$('.opt-lane').checked = s.lane;
+    this.$('.opt-easy').checked = s.easy;
+    this.$('.opt-monitor').checked = s.monitor;
+    this.$('.opt-monitor').disabled = home;
+    this.$('.opt-monitor-wrap').classList.toggle('disabled', home);
+    this.$('.monitor-opts').hidden = !s.monitor || home;
+    this.$('.mic-vol').value = s.volume;
+    this.$('.mic-rev').value = s.reverb;
+    this.$('.opt-delay').value = s.delayMs;
+    this.$('.opt-delay-out').textContent = `${s.delayMs} ms`;
+    this.$('.mic-toggle').textContent = this.mic.on ? 'Turn mic off' : 'Turn mic on';
+    this.$('.mic-btn').classList.toggle('on', this.mic.on);
+  }
+
+  paintMeter() {
+    this.$('.meter i').style.width = `${Math.round(this.mic.level * 100)}%`;
   }
 
   async fillDevices() {
@@ -230,23 +535,19 @@ export class SingView {
   }
 
   async toggleMic(deviceId, quiet = false) {
-    const btn = this.$('.mic-toggle');
-    if (this.mic.stream && deviceId === undefined) {
+    if (this.mic.on && deviceId === undefined) {
       this.mic.disable();
-      btn.textContent = 'Turn mic on';
-      this.$('.mic-btn').classList.remove('on');
-      this.$('.mic-lat').textContent = '';
+      this.paintMicPanel();
       return;
     }
     try {
       await this.mic.enable(deviceId ?? this.$('.mic-dev').value);
-      btn.textContent = 'Turn mic off';
-      this.$('.mic-btn').classList.add('on');
-      await this.fillDevices();
-      this.$('.mic-lat').textContent = `Estimated delay ${this.mic.latencyMs} ms. Above about 20 ms singers notice an echo.`;
+      await this.fillDevices(); // labels appear once permission is granted
+      this.resetScore();
     } catch (e) {
       if (!quiet) toast(`Microphone: ${e.message}`, 'error');
     }
+    this.paintMicPanel();
   }
 
   wake() {
@@ -268,11 +569,22 @@ export class SingView {
     else if (k === '[') this.nudgeOffset(0.1);
     else if (k === ']') this.nudgeOffset(-0.1);
     else if (k === 'f' || k === 'F') toggleFullscreen();
-    else if (k === 'Home') this.engine.seek(0);
+    else if (k === 'Home') { this.engine.seek(0); this.resetScore(); }
+    else if (k === 'Escape' && !this.$('.score-card').hidden) this.hideScoreCard();
     else if (k === 'Escape' && !document.fullscreenElement) location.hash = '#/';
     else return;
     this.wake();
   }
+}
+
+function roundRect(g, x, y, w, h, r) {
+  g.beginPath();
+  g.moveTo(x + r, y);
+  g.arcTo(x + w, y, x + w, y + h, r);
+  g.arcTo(x + w, y + h, x, y + h, r);
+  g.arcTo(x, y + h, x, y, r);
+  g.arcTo(x, y, x + w, y, r);
+  g.fill();
 }
 
 function toggleFullscreen() {

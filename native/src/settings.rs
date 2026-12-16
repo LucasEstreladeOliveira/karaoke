@@ -14,6 +14,14 @@ pub struct Settings {
     pub mic_volume: f32,
     pub mic_reverb: f32,
     pub fullscreen_when_singing: bool,
+    /// "home": mics go into the home theater, whose mic out reaches the computer for scoring.
+    /// "computer": no home theater; a USB mic straight into the computer.
+    pub setup: String,
+    pub mic_monitor: bool,
+    pub scoring: bool,
+    pub lane: bool,
+    pub easy: bool,
+    pub delay_ms: f32,
 }
 
 impl Default for Settings {
@@ -28,6 +36,12 @@ impl Default for Settings {
             mic_volume: 0.9,
             mic_reverb: 0.25,
             fullscreen_when_singing: false,
+            setup: "computer".into(),
+            mic_monitor: false,
+            scoring: true,
+            lane: true,
+            easy: false,
+            delay_ms: 0.0,
         }
     }
 }

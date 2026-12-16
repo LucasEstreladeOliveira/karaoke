@@ -7,11 +7,14 @@ mod dsp;
 mod library;
 mod lrc;
 mod lyrics_search;
+mod pitch;
+mod score;
 mod separation;
 mod settings;
 mod theme;
 mod ui_edit;
 mod ui_library;
+mod ui_score;
 mod ui_sing;
 
 fn main() -> eframe::Result {

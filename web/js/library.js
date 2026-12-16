@@ -93,6 +93,7 @@ export class Library {
       const lyr = s.lyricsState === 'synced' ? '<span class="tag ok">Synced lyrics</span>'
         : s.lyricsState === 'plain' ? '<span class="tag warn">Lyrics not synced</span>'
         : '<span class="tag warn">No lyrics</span>';
+      const best = s.bestScore ? `<span class="tag song-best" title="Best score">Best ${s.bestScore.score} · ${esc(s.bestScore.grade)}</span>` : '';
       const canSeparate = demucs && (st === 'none' || st === 'error');
       return `
         <li class="song" data-id="${s.id}">
@@ -103,7 +104,7 @@ export class Library {
               <span class="song-artist">${esc(s.artist || 'Unknown artist')}${s.duration ? ` · ${fmtTime(s.duration)}` : ''}</span>
             </span>
           </button>
-          <span class="song-tags">${stems}${lyr}</span>
+          <span class="song-tags">${best}${stems}${lyr}</span>
           <span class="song-actions">
             <button class="btn ghost" data-act="edit">Lyrics</button>
             ${canSeparate ? `<button class="btn ghost" data-act="separate">${st === 'error' ? 'Retry split' : 'Split vocals'}</button>` : ''}

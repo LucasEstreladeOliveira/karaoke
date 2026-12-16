@@ -14,6 +14,10 @@ export const api = {
     method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(patch),
   }).then(json),
   remove: (id) => fetch(`/api/songs/${id}`, { method: 'DELETE' }).then(json),
+  melody: (id) => fetch(`/api/songs/${id}/melody`).then((r) => (r.ok ? r.json() : null)),
+  saveMelody: (id, m) => fetch(`/api/songs/${id}/melody`, {
+    method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(m),
+  }).then(json),
   separate: (id) => fetch(`/api/songs/${id}/separate`, { method: 'POST' }).then(json),
   searchLyrics: (params) => fetch(`/api/lyrics/search?${new URLSearchParams(params)}`).then(json),
 

@@ -146,6 +146,11 @@ struct Shared {
     latency_us: AtomicU64,
     mic: Mutex<VecDeque<f32>>,
     mic_on: AtomicBool,
+    /// Play the mic through the speakers (off when the home theater already does it).
+    mic_monitor: AtomicBool,
+    /// Mono mic samples for pitch analysis, drained by the UI thread.
+    analysis: Mutex<VecDeque<f32>>,
+    input_latency_us: AtomicU64,
     mic_volume: AtomicU32,
     mic_reverb: AtomicU32,
     load_progress: AtomicU32,
@@ -189,6 +194,9 @@ impl Engine {
             latency_us: AtomicU64::new(0),
             mic: Mutex::new(VecDeque::with_capacity(48_000)),
             mic_on: AtomicBool::new(false),
+            mic_monitor: AtomicBool::new(false),
+            analysis: Mutex::new(VecDeque::with_capacity(48_000)),
+            input_latency_us: AtomicU64::new(10_000),
             mic_volume: AtomicU32::new(0.9f32.to_bits()),
             mic_reverb: AtomicU32::new(0.25f32.to_bits()),
             load_progress: AtomicU32::new(0),
@@ -491,7 +499,31 @@ impl Engine {
         if let Ok(mut q) = self.shared.mic.lock() {
             q.clear();
         }
+        if let Ok(mut q) = self.shared.analysis.lock() {
+            q.clear();
+        }
     }
+    pub fn set_mic_monitor(&self, on: bool) {
+        self.shared.mic_monitor.store(on, Relaxed);
+        if !on {
+            if let Ok(mut q) = self.shared.mic.lock() {
+                q.clear();
+            }
+        }
+    }
+
+    /// Move new mic samples (mono, at `self.rate`) into `out`.
+    pub fn drain_mic(&self, out: &mut Vec<f32>) {
+        if let Ok(mut q) = self.shared.analysis.lock() {
+            out.extend(q.drain(..));
+        }
+    }
+
+    /// Time from the mic capturing sound to the app receiving it, in seconds.
+    pub fn input_latency(&self) -> f64 {
+        self.shared.input_latency_us.load(Relaxed) as f64 / 1e6
+    }
+
     pub fn mic_active(&self) -> bool {
         self.input.is_some()
     }
@@ -549,7 +581,7 @@ where
                 // Pull the mic samples for this buffer.
                 let frames = data.len() / channels;
                 mic_buf.clear();
-                let mic_on = shared.mic_on.load(Relaxed);
+                let mic_on = shared.mic_on.load(Relaxed) && shared.mic_monitor.load(Relaxed);
                 if mic_on {
                     if let Ok(mut q) = shared.mic.try_lock() {
                         while q.len() > max_mic_backlog + frames {
@@ -637,15 +669,26 @@ where
     device
         .build_input_stream(
             config.clone(),
-            move |data: &[T], _: &cpal::InputCallbackInfo| {
-                if let Ok(mut q) = shared.mic.try_lock() {
-                    for frame in data.chunks(channels) {
-                        // Mix all input channels: a mono mic may arrive on either side.
-                        let s: f32 = frame.iter().map(|&x| f32::from_sample_(x)).sum::<f32>();
+            move |data: &[T], info: &cpal::InputCallbackInfo| {
+                let ts = info.timestamp();
+                if let Some(d) = ts.callback.checked_duration_since(ts.capture) {
+                    shared.input_latency_us.store(d.as_micros() as u64, Relaxed);
+                }
+                let monitor = shared.mic_monitor.load(Relaxed);
+                let mut mq = if monitor { shared.mic.try_lock().ok() } else { None };
+                let mut aq = shared.analysis.try_lock().ok();
+                for frame in data.chunks(channels) {
+                    // Mix all input channels: a mono mic may arrive on either side.
+                    let s: f32 = frame.iter().map(|&x| f32::from_sample_(x)).sum::<f32>();
+                    if let Some(q) = mq.as_mut() {
                         q.push_back(s);
                     }
-                    let cap = 48_000;
-                    while q.len() > cap {
+                    if let Some(q) = aq.as_mut() {
+                        q.push_back(s);
+                    }
+                }
+                for q in [mq.as_mut(), aq.as_mut()].into_iter().flatten() {
+                    while q.len() > 48_000 {
                         q.pop_front();
                     }
                 }

@@ -1,12 +1,34 @@
-// Optional microphone path through the computer: input -> gain -> (dry + reverb) -> speakers.
-// If the home theater already mixes its own mic inputs into its amplifier, leave this off:
-// that path has no computer latency at all.
+// Microphone: one input used for two things.
+//   1. Listening, for scoring: pitch is read from the input several times a second.
+//   2. Monitoring (optional): your voice, with echo, through the speakers.
+//
+// Two setups:
+//   home     The mics plug into the home theater, whose amplifier already plays them with no
+//            delay. Its "mic out" goes into the computer (USB audio interface) only for scoring,
+//            so monitoring stays off.
+//   computer No home theater: a USB mic straight into the computer, music on its speakers or
+//            headphones. Echo cancellation keeps the music out of the mic so it isn't scored.
+
+import { resampleTo16k, yin, NEEDED, RATE } from './pitch.js';
+
+export const SETUPS = {
+  home: { label: 'Home theater', monitor: false, echoCancellation: false },
+  computer: { label: 'This computer', monitor: false, echoCancellation: true },
+};
+
+const DEFAULTS = {
+  setup: 'computer', deviceId: '', enabled: false, monitor: false,
+  volume: 0.9, reverb: 0.25, scoring: true, easy: false, delayMs: 0, lane: true,
+};
 
 export class Mic {
   constructor(ctx) {
     this.ctx = ctx;
     this.stream = null;
     this.source = null;
+    this.analyser = ctx.createAnalyser();
+    this.analyser.fftSize = 4096;
+    this.buf = new Float32Array(this.analyser.fftSize);
     this.input = ctx.createGain();
     this.dry = ctx.createGain();
     this.wet = ctx.createGain();
@@ -16,7 +38,8 @@ export class Mic {
     this.input.connect(this.dry).connect(this.out);
     this.input.connect(this.reverb).connect(this.wet).connect(this.out);
     this.out.connect(ctx.destination);
-    this.settings = { enabled: false, deviceId: '', volume: 0.9, reverb: 0.25, ...load() };
+    this.settings = { ...DEFAULTS, ...load() };
+    this.level = 0;
     this._apply();
   }
 
@@ -25,12 +48,15 @@ export class Mic {
     return all.filter((d) => d.kind === 'audioinput');
   }
 
+  get on() { return !!this.stream; }
+
   async enable(deviceId = this.settings.deviceId) {
     this.disable(false);
+    const setup = SETUPS[this.settings.setup] || SETUPS.computer;
     this.stream = await navigator.mediaDevices.getUserMedia({
       audio: {
         deviceId: deviceId ? { exact: deviceId } : undefined,
-        echoCancellation: false,
+        echoCancellation: setup.echoCancellation,
         noiseSuppression: false,
         autoGainControl: false,
         latency: 0,
@@ -38,6 +64,7 @@ export class Mic {
       },
     });
     this.source = this.ctx.createMediaStreamSource(this.stream);
+    this.source.connect(this.analyser);
     this.source.connect(this.input);
     this.settings.enabled = true;
     this.settings.deviceId = deviceId || '';
@@ -49,15 +76,48 @@ export class Mic {
     this.source?.disconnect();
     this.stream?.getTracks().forEach((t) => t.stop());
     this.source = this.stream = null;
+    this.level = 0;
     if (persist) { this.settings.enabled = false; save(this.settings); }
   }
 
-  set volume(v) { this.settings.volume = v; this._apply(); save(this.settings); }
-  get volume() { return this.settings.volume; }
-  set reverbMix(v) { this.settings.reverb = v; this._apply(); save(this.settings); }
-  get reverbMix() { return this.settings.reverb; }
+  /** Change setup; the input is reopened because echo cancellation differs. */
+  async setSetup(name) {
+    this.settings.setup = name;
+    this.settings.monitor = SETUPS[name].monitor;
+    this._apply();
+    save(this.settings);
+    if (this.stream) await this.enable();
+  }
 
-  /** Round-trip estimate the browser reports, in milliseconds. */
+  set(key, value) {
+    this.settings[key] = value;
+    this._apply();
+    save(this.settings);
+  }
+
+  /** Current sung pitch as a MIDI note, or null. Also updates `level` (0..1) for the meter. */
+  readPitch() {
+    if (!this.stream) return null;
+    this.analyser.getFloatTimeDomainData(this.buf);
+    const need = Math.ceil((NEEDED + 8) * this.ctx.sampleRate / RATE);
+    const tail = this.buf.subarray(this.buf.length - need);
+    let sum = 0;
+    for (let i = 0; i < tail.length; i++) sum += tail[i] * tail[i];
+    const rms = Math.sqrt(sum / tail.length);
+    this.level = Math.min(1, this.level * 0.8 + Math.min(1, rms * 6) * 0.2);
+    const x = resampleTo16k(tail, this.ctx.sampleRate);
+    return yin(x, x.length - NEEDED, { threshold: 0.15, gate: 0.006 });
+  }
+
+  /** How far behind the music the analysed voice is, in seconds. */
+  get scoreDelay() {
+    const track = this.stream?.getAudioTracks()[0];
+    const inLat = track?.getSettings?.().latency || 0.01;
+    const window = NEEDED / 2 / RATE;
+    return inLat + window + this.settings.delayMs / 1000;
+  }
+
+  /** Delay of the monitored voice through the speakers, in milliseconds. */
   get latencyMs() {
     const track = this.stream?.getAudioTracks()[0];
     const inLat = track?.getSettings?.().latency || 0;
@@ -66,9 +126,10 @@ export class Mic {
 
   _apply() {
     const t = this.ctx.currentTime;
-    this.out.gain.setTargetAtTime(this.settings.volume, t, 0.02);
-    this.dry.gain.setTargetAtTime(1 - this.settings.reverb * 0.5, t, 0.02);
-    this.wet.gain.setTargetAtTime(this.settings.reverb, t, 0.02);
+    const s = this.settings;
+    this.out.gain.setTargetAtTime(s.monitor ? s.volume : 0, t, 0.02);
+    this.dry.gain.setTargetAtTime(1 - s.reverb * 0.5, t, 0.02);
+    this.wet.gain.setTargetAtTime(s.reverb, t, 0.02);
   }
 }
 

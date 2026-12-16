@@ -112,6 +112,11 @@ impl KaraokeApp {
                                             action = Some((s.id.clone(), "edit"));
                                         }
                                         ui.add_space(10.0);
+                                        if let Some(b) = s.extra.get("bestScore") {
+                                            let sc = b.get("score").and_then(|v| v.as_u64()).unwrap_or(0);
+                                            let g = b.get("grade").and_then(|v| v.as_str()).unwrap_or("");
+                                            self.tag(ui, &format!("Best {sc} · {g}"), t.text);
+                                        }
                                         match e.lyrics {
                                             LyricsState::Synced => self.tag(ui, "Synced lyrics", t.ok),
                                             LyricsState::Plain => self.tag(ui, "Lyrics not synced", t.warn),

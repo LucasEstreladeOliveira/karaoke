@@ -33,6 +33,23 @@ Keep the mics on the home theater. Its amplifier mixes them with zero delay, and
 
 Expect a little delay going through the computer. On PipeWire, `pw-metadata -n settings 0 clock.force-quantum 128` brings it down while you sing.
 
+## Scoring
+
+Open **Mic & score** in the sing view and pick your setup:
+
+* **Home theater.** The mics plug into the home theater, so you hear yourself through its amplifier with no delay. Connect its *mic out* to the computer (a USB audio interface) and choose that input. The computer only listens.
+* **This computer.** No home theater: a USB mic straight into the computer, with music on its speakers or headphones. In the browser, echo cancellation keeps the music out of the mic; in the Linux app, headphones work best. You can also turn on *Hear my voice through the speakers* (with echo).
+
+| Part | Weight | How it's measured |
+|---|---|---|
+| Pitch | 65% | Several times a second your note is compared with the original singer's. Within half a semitone gets full credit, fading to none at one semitone. Any octave counts. |
+| Timing | 20% | Starting each phrase within 0.15 s of the original gets full credit, fading to none at 0.4 s. |
+| Coverage | 15% | How much of the sung part you actually sang. |
+
+Pauses never count, and parts you skip aren't held against you. Each lyric line gets a rating (Perfect, Great, Good, Miss), and the song ends with a score card: total, grade (S ≥ 90, A ≥ 80, B ≥ 65, C ≥ 50, D), and best and worst lines. The best score shows in the library. *Easy mode* scores only the shape of the melody, so singing the whole song in another key still counts. Raise *Delay correction* if your dots in the pitch lane trail the notes.
+
+The reference melody is read from the separated vocal track and cached in the song's `melody.json`. Until a song is split with Demucs, it is guessed from the full mix and scores are rough.
+
 ## Example: "Break of Dawn" (Michael Jackson)
 
 Songs and lyrics are not bundled. Use your own copy of the track.
@@ -99,5 +116,4 @@ Environment knobs: `KARAOKE_DEMUCS` (path to the binary), `KARAOKE_DEMUCS_MODEL`
 * Key change (pitch shift without changing tempo), via Rubber Band.
 * Automatic lyric timing from the separated vocal track (WhisperX forced alignment).
 * A queue, and adding songs from a phone on the same Wi-Fi.
-* Pitch scoring from the mic.
 * macOS `.app` bundle.

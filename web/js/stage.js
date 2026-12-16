@@ -122,7 +122,7 @@ export class Stage {
 }
 
 /** When the current line is considered sung through. */
-function lineEnd(lines, i) {
+export function lineEnd(lines, i) {
   const l = lines[i];
   const next = lines[i + 1];
   const est = l.time + Math.max(2, l.text.length * 0.11);
