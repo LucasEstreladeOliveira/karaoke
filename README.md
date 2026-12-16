@@ -87,6 +87,8 @@ node scripts/sync-lyrics.mjs --audio song.mp3 --lyrics song.lrc --out synced.lrc
 
 Whisper's word times come from DTW (aligning each word to the audio through the model's attention), which is precise to about a tenth of a second; its plain timestamps can drift by seconds on music. A 4-minute song takes a few minutes on an M1.
 
+**In the app it happens by itself:** when you add lyrics to a song (or swap them for different ones), the server syncs them to the recording in the background, and the library shows "Syncing lyrics…". The sing view and the editor pick up the new timing when it's done. Timing tweaks and small corrections don't start a new sync, and if you edit the lyrics while it runs, your version wins. The lyrics editor also has a **Sync to recording** button for songs that already had lyrics. The previous version is kept as `lyrics.before-autosync.lrc`.
+
 Without Whisper (`--no-whisper`, or when it isn't installed), lyrics that already have timestamps are fitted to the vocal onsets: the overall shift and tempo first, then small per-line corrections. This only fixes small errors and can be fooled by a lead instrument, so check the result. The previous lyrics are always kept as `lyrics.backup-<date>.lrc` in the song's folder.
 
 ## Example: "Break of Dawn" (Michael Jackson)
@@ -156,3 +158,7 @@ Environment knobs: `KARAOKE_DEMUCS` (path to the binary), `KARAOKE_DEMUCS_MODEL`
 * Automatic lyric timing from the separated vocal track (WhisperX forced alignment).
 * A queue, and adding songs from a phone on the same Wi-Fi.
 * macOS `.app` bundle.
+
+## Duplicates
+
+Adding a song that is already in the library (the same audio file, or the same title and artist) is refused with a note saying where it is. When the server or the Linux app starts, duplicates that got in some other way are merged: the copy with lyrics, stems and scores is kept (with the best score of all copies), and the others are moved to `<library>/.trash`, from where they can be restored by moving the folder back.

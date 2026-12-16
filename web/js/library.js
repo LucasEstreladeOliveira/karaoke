@@ -73,7 +73,7 @@ export class Library {
     }
     this.render();
     clearTimeout(this.pollTimer);
-    if (this.songs.some((s) => ['queued', 'running'].includes(s.stems?.state))) {
+    if (this.songs.some((s) => ['queued', 'running'].includes(s.stems?.state) || ['queued', 'running'].includes(s.sync?.state))) {
       this.pollTimer = setTimeout(() => this.refresh(), 2000);
     }
   }
@@ -90,7 +90,11 @@ export class Library {
         : st === 'queued' ? '<span class="tag busy">Queued</span>'
         : st === 'error' ? `<span class="tag err" title="${esc(s.stems.error)}">Separation failed</span>`
         : '<span class="tag dim">Basic vocal cut</span>';
-      const lyr = s.lyricsState === 'synced' ? '<span class="tag ok">Synced lyrics</span>'
+      const sy = s.sync?.state;
+      const lyr = sy === 'running' ? `<span class="tag busy" title="Whisper is timing the lyrics to this recording">Syncing lyrics${s.sync.stage ? `: ${esc(s.sync.stage)}` : ''}…</span>`
+        : sy === 'queued' ? '<span class="tag busy" title="Waiting for another song to finish syncing">Lyrics sync queued</span>'
+        : sy === 'error' ? `<span class="tag err" title="${esc(s.sync.error)}">Lyrics sync failed</span>`
+        : s.lyricsState === 'synced' ? `<span class="tag ok"${sy === 'done' ? ' title="Timed word by word to this recording"' : ''}>Synced lyrics</span>`
         : s.lyricsState === 'plain' ? '<span class="tag warn">Lyrics not synced</span>'
         : '<span class="tag warn">No lyrics</span>';
       const best = s.bestScore ? `<span class="tag song-best" title="Best score">Best ${s.bestScore.score} · ${esc(s.bestScore.grade)}${s.bestScore.level ? ` (${esc(s.bestScore.level[0].toUpperCase() + s.bestScore.level.slice(1))})` : ''}</span>` : '';
@@ -147,8 +151,9 @@ export class Library {
     this.render();
     for (const f of audio) {
       try {
-        await api.upload(f, (p) => { this.uploads.set(f.name, p); this.render(); });
-        toast(`Added ${f.name}`);
+        const song = await api.upload(f, (p) => { this.uploads.set(f.name, p); this.render(); });
+        if (song.duplicate) toast(`${f.name} is already in your library as “${song.title}${song.artist ? ` · ${song.artist}` : ''}”`);
+        else toast(`Added ${f.name}`);
       } catch (err) {
         toast(`${f.name}: ${err.message}`, 'error');
       }

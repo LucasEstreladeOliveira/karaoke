@@ -17,6 +17,7 @@ import { parseLrc, formatStamp } from '../web/js/lrc.js';
 import { syncLines } from './sync/align.mjs';
 import { loadSong, voiceShare, snapToOnsets, fitToOnsets, resample, writeWav, tmpDir } from './sync/audio.mjs';
 import { findWhisper, transcribe, promptFrom } from './sync/whisper.mjs';
+import { detectLanguage } from './sync/lang.mjs';
 
 const HELP = `Sync lyrics to a song.
 
@@ -26,13 +27,15 @@ Usage:
 
 Options:
   --dry-run        show the new timing without saving
-  --lang CODE      language sung, for Whisper (pt, en, es…; default: detect)
+  --lang CODE      language sung, for Whisper (pt, en, es…; default: guessed from the lyrics)
   --model FILE     whisper.cpp model (default: the best one installed)
   --no-whisper     use the waveform only (lyrics must already have timestamps)
   --no-words       time lines only, not every word
   --no-prompt      do not give Whisper the lyrics as a hint
   --listen WHAT    what Whisper hears: vocals or mix (default: vocals if split with Demucs, else mix)
   --snap           also snap Whisper's line starts onto vocal onsets in the waveform
+  --vocals FILE    a separated vocal track for the song (with --audio)
+  --report FILE    also write what was done as JSON
   --keep-temp      keep the temporary audio files
   -h, --help       this help
 
@@ -62,6 +65,8 @@ function parseArgs(argv) {
     else if (a === '--audio') o.audio = next();
     else if (a === '--lyrics') o.lyrics = next();
     else if (a === '--out') o.out = next();
+    else if (a === '--vocals') o.vocals = next();
+    else if (a === '--report') o.report = next();
     else if (a.startsWith('-')) fail(`Unknown option ${a} (see --help)`);
     else rest.push(a);
   }
@@ -121,6 +126,7 @@ async function main() {
   if (o.audio) {
     if (!o.lyrics) fail('--audio needs --lyrics');
     audioFile = o.audio;
+    vocalsFile = o.vocals;
     lyricsText = fs.readFileSync(o.lyrics, 'utf8');
     outFile = o.out || o.lyrics.replace(/(\.\w+)?$/, '.synced.lrc');
   } else {
@@ -138,6 +144,10 @@ async function main() {
   const parsed = parseLrc(lyricsText, { keepUnsynced: true });
   const lines = parsed.lines.map((l) => ({ text: l.text, time: l.time, words: l.words }));
   if (!lines.some((l) => l.text)) fail('The lyrics are empty');
+  if (o.lang === 'auto') {
+    o.lang = detectLanguage(lines.map((l) => l.text).join('\n'));
+    if (o.lang !== 'auto') log(`Language: ${o.lang} (from the lyrics)`);
+  }
 
   const tmp = tmpDir();
   try {
@@ -187,6 +197,7 @@ async function main() {
       log(`Previous lyrics kept in ${path.basename(backup)}`);
     }
     fs.writeFileSync(outFile, text);
+    if (o.report) fs.writeFileSync(o.report, JSON.stringify({ method, lang: o.lang, stats: result.stats || null }));
     if (song && song.meta.offset) {
       // The new timestamps already match the recording.
       fs.writeFileSync(path.join(song.dir, 'meta.json'), JSON.stringify({ ...song.meta, offset: 0 }, null, 2));

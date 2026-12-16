@@ -112,3 +112,11 @@ test('precise DTW word times are preferred over segment timestamps', () => {
   assert.equal(words[1].start, 30.18);
   assert.equal(words[2].start, 22.73); // no DTW: segment time
 });
+
+test('language is guessed from the lyrics', async () => {
+  const { detectLanguage } = await import('../scripts/sync/lang.mjs');
+  assert.equal(detectLanguage('Capim do vale, vara de goiabeira\nQue eu tenho um carinho para lhe fazer\nNão é Deus, mas acham que sim\nQue fim levou o amor?\nPlantei um pé de fulô'), 'pt');
+  assert.equal(detectLanguage("I don't know what you want from me\nAll the love that you gave\nIt's just the way it is, baby"), 'en');
+  assert.equal(detectLanguage('Yo quiero estar contigo\nEres mi corazón y nunca te dejaré\nPero ahora no estoy'), 'es');
+  assert.equal(detectLanguage('la la la\noh oh'), 'auto');
+});

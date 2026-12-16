@@ -5,6 +5,16 @@ import { parseLrc, toLrc, formatStamp } from './lrc.js';
 
 const TAP_LEAD = 0.15; // people tap a little after a line starts; pull stamps back by this much
 
+/** Retime a line; its word times (from an automatic sync) move along with it. */
+function setLineTime(l, t) {
+  if (t === null) { l.time = null; l.words = null; return; }
+  if (l.words && l.time !== null) {
+    const d = t - l.time;
+    l.words = l.words.map((w) => ({ ...w, time: Math.max(0, Math.round((w.time + d) * 100) / 100) }));
+  }
+  l.time = t;
+}
+
 export class Editor {
   constructor(root, engine) {
     this.root = root;
@@ -23,6 +33,7 @@ export class Editor {
           <input class="ed-artist" type="text" placeholder="Artist" aria-label="Artist">
         </div>
         <button class="btn ghost ed-find">Find lyrics online</button>
+        <button class="btn ghost ed-autosync" hidden title="Listen to the recording with Whisper and time every line and word">Sync to recording</button>
         <button class="btn ghost ed-sing">Sing</button>
         <button class="btn primary ed-save">Save</button>
       </header>
@@ -43,6 +54,7 @@ export class Editor {
             <label class="slider compact"><span>Vocal</span><input class="ed-vocal" type="range" min="0" max="1" step="0.01" value="1"></label>
             <button class="btn primary ed-tap">Tap line</button>
           </div>
+          <p class="ed-autonote" hidden></p>
           <ol class="ed-lines"></ol>
         </section>
       </div>
@@ -84,7 +96,7 @@ export class Editor {
       const nudge = e.target.closest('[data-nudge]');
       if (nudge) {
         const l = this.lines[i];
-        if (l.time !== null) { l.time = Math.max(0, l.time + Number(nudge.dataset.nudge)); this.toText(); this.engine.seek(Math.max(0, l.time - 1)); }
+        if (l.time !== null) { setLineTime(l, Math.max(0, Math.round((l.time + Number(nudge.dataset.nudge)) * 100) / 100)); this.toText(); this.engine.seek(Math.max(0, l.time - 1)); }
         return;
       }
       this.target = i;
@@ -94,6 +106,7 @@ export class Editor {
     });
 
     $('.ed-find').onclick = () => this.openSearch();
+    $('.ed-autosync').onclick = () => this.autoSync();
     $('.modal-close').onclick = () => this.closeSearch();
     $('.ed-modal').addEventListener('click', (e) => { if (e.target.classList.contains('ed-modal')) this.closeSearch(); });
     $('.ed-search').onsubmit = (e) => { e.preventDefault(); this.search(e.target.q.value); };
@@ -136,6 +149,8 @@ export class Editor {
     this.target = firstOpen >= 0 ? firstOpen : 0;
     this.renderLines();
     document.title = `Lyrics · ${s.title}`;
+    this.paintSync();
+    api.status().then((st) => { if (this.song?.id === id) this.$('.ed-autosync').hidden = !st.whisper; }).catch(() => {});
 
     this.$('.ed-play').disabled = true;
     try {
@@ -152,6 +167,7 @@ export class Editor {
 
   async hide() {
     cancelAnimationFrame(this.raf);
+    clearTimeout(this.syncTimer);
     this.engine.stop();
     document.removeEventListener('keydown', this.onKey);
     window.removeEventListener('beforeunload', this.onUnload);
@@ -164,7 +180,7 @@ export class Editor {
 
   fromText() {
     const parsed = parseLrc(this.ta.value, { keepUnsynced: true });
-    this.lines = parsed.lines.map((l) => ({ time: l.time, text: l.text }));
+    this.lines = parsed.lines.map((l) => ({ time: l.time, text: l.text, words: l.words }));
     this.target = Math.min(this.target, Math.max(0, this.lines.length - 1));
     this.renderLines();
   }
@@ -214,7 +230,7 @@ export class Editor {
     if (!this.lines.length) return;
     if (!this.engine.playing) { this.engine.play(); return; }
     const t = Math.max(0, this.engine.currentTime - TAP_LEAD);
-    this.lines[this.target].time = Math.round(t * 100) / 100;
+    setLineTime(this.lines[this.target], Math.round(t * 100) / 100);
     if (this.target < this.lines.length - 1) this.target++;
     this.toText();
   }
@@ -226,7 +242,7 @@ export class Editor {
     const l = this.lines[this.target];
     if (!l) return;
     const back = l.time;
-    l.time = null;
+    setLineTime(l, null);
     this.toText();
     if (back !== null) this.engine.seek(Math.max(0, back - 3));
   }
@@ -252,14 +268,72 @@ export class Editor {
         artist: this.$('.ed-artist').value,
         lyrics: this.ta.value,
       });
+      const wasSyncing = ['queued', 'running'].includes(this.song.sync?.state);
       this.song = { ...this.song, ...updated };
       this.dirty = false;
       if (!quiet) toast('Saved');
+      if (!wasSyncing && updated.sync?.state === 'queued') toast('Syncing the new lyrics to the recording in the background (a few minutes)');
+      this.paintSync();
       return true;
     } catch (e) {
       toast(`Could not save: ${e.message}`, 'error');
       return false;
     }
+  }
+
+  // ------------------------------------------------------------ automatic sync (Whisper)
+
+  async autoSync() {
+    if (!this.song) return;
+    if (this.dirty && !(await this.save(true))) return;
+    try {
+      const updated = await api.sync(this.song.id);
+      this.song.sync = updated.sync;
+      toast('Syncing the lyrics to the recording (a few minutes)');
+    } catch (e) {
+      toast(e.message, 'error');
+    }
+    this.paintSync();
+  }
+
+  paintSync() {
+    const s = this.song?.sync || {};
+    const busy = s.state === 'queued' || s.state === 'running';
+    const btn = this.$('.ed-autosync');
+    btn.disabled = busy;
+    btn.textContent = busy ? 'Syncing…' : 'Sync to recording';
+    const msg = s.state === 'queued' ? 'Waiting to sync these lyrics to the recording…'
+      : s.state === 'running' ? `Syncing to the recording: ${s.stage || 'starting'}… This takes a few minutes, and you can leave this page.`
+      : s.state === 'error' ? s.error
+      : s.state === 'weak' || s.state === 'skipped' ? s.note : '';
+    const note = this.$('.ed-autonote');
+    note.textContent = msg || '';
+    note.hidden = !msg;
+    note.classList.toggle('err', s.state === 'error');
+    note.classList.toggle('busy', busy);
+    clearTimeout(this.syncTimer);
+    if (busy) this.syncTimer = setTimeout(() => this.pollSync(), 3000);
+  }
+
+  async pollSync() {
+    const id = this.song?.id;
+    if (!id) return;
+    let fresh;
+    try { fresh = await api.song(id); } catch { return this.paintSync(); }
+    if (this.song?.id !== id) return;
+    const was = this.song.sync?.state;
+    this.song.sync = fresh.sync;
+    if (fresh.sync?.state === 'done' && was !== 'done') {
+      if (!this.dirty) {
+        this.song = { ...this.song, ...fresh };
+        this.ta.value = fresh.lyrics || '';
+        this.fromText();
+        toast('Lyrics synced to the recording, word by word');
+      } else {
+        toast('The automatic sync finished, but you have unsaved changes. Saving keeps your version.');
+      }
+    }
+    this.paintSync();
   }
 
   openSearch() {

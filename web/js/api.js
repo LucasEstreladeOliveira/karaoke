@@ -18,6 +18,7 @@ export const api = {
   saveMelody: (id, m) => fetch(`/api/songs/${id}/melody`, {
     method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(m),
   }).then(json),
+  sync: (id) => fetch(`/api/songs/${id}/sync`, { method: 'POST' }).then(json),
   separate: (id) => fetch(`/api/songs/${id}/separate`, { method: 'POST' }).then(json),
   searchLyrics: (params) => fetch(`/api/lyrics/search?${new URLSearchParams(params)}`).then(json),
 

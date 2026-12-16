@@ -35,6 +35,7 @@ export class SingView {
         <button class="btn icon back" title="Back to library (Esc)" aria-label="Back to library">←</button>
         <div class="now"><b class="now-title"></b><span class="now-artist"></span></div>
         <span class="mode-tag"></span>
+        <span class="sync-tag" hidden title="Whisper is timing the lyrics to this recording. They will update by themselves.">Syncing lyrics…</span>
         <button class="btn ghost to-edit">Edit lyrics</button>
       </div>
       <div class="loading"><div class="loading-box"><p>Loading song…</p><progress max="1" value="0"></progress></div></div>
@@ -196,6 +197,8 @@ export class SingView {
     this.parsed = parseLrc(s.lyrics);
     this.stage.setLyrics(this.parsed, { title: s.title, artist: s.artist });
     this.paintOffset();
+    this.offsetDirty = false;
+    this.watchSync();
 
     try {
       await this.engine.load(s, {
@@ -235,6 +238,7 @@ export class SingView {
 
   hide() {
     cancelAnimationFrame(this.raf);
+    clearTimeout(this.syncTimer);
     this.engine._splitWorker?.terminate();
     this.engine.stop();
     this.mic.disable(false);
@@ -525,7 +529,36 @@ export class SingView {
     this.wake();
   }
 
+  /** While the lyrics are being synced in the background, show it and swap them in when done. */
+  watchSync() {
+    clearTimeout(this.syncTimer);
+    const s = this.song?.sync || {};
+    const busy = s.state === 'queued' || s.state === 'running';
+    const tag = this.$('.sync-tag');
+    tag.hidden = !busy;
+    tag.textContent = s.state === 'running' && s.stage ? `Syncing lyrics: ${s.stage}…` : 'Syncing lyrics…';
+    if (!busy) return;
+    const id = this.song.id;
+    this.syncTimer = setTimeout(async () => {
+      const fresh = await api.song(id).catch(() => null);
+      if (!fresh || this.song?.id !== id) return;
+      this.song.sync = fresh.sync;
+      if (fresh.sync?.state === 'done' && fresh.lyrics !== this.song.lyrics) {
+        this.song.lyrics = fresh.lyrics;
+        this.song.offset = fresh.offset || 0;
+        this.offsetDirty = false;
+        this.parsed = parseLrc(fresh.lyrics);
+        this.stage.setLyrics(this.parsed, { title: this.song.title, artist: this.song.artist });
+        this.paintOffset();
+        if (this.melody && !this.engine.playing) this.resetScore();
+        toast('Lyrics synced to this recording');
+      }
+      this.watchSync();
+    }, 4000);
+  }
+
   nudgeOffset(d) {
+    this.offsetDirty = true;
     this.song.offset = Math.round(((this.song.offset || 0) + d) * 10) / 10;
     this.paintOffset();
     clearTimeout(this.saveTimer);
@@ -535,7 +568,9 @@ export class SingView {
   flushOffset() {
     clearTimeout(this.saveTimer);
     if (this.melody && !this.engine.playing) this.resetScore(); // move the lane with the lyrics
-    if (this.song) api.update(this.song.id, { offset: this.song.offset || 0 }).catch(() => {});
+    // Only when changed here, so an offset reset by a background sync is not undone.
+    if (this.song && this.offsetDirty) api.update(this.song.id, { offset: this.song.offset || 0 }).catch(() => {});
+    this.offsetDirty = false;
   }
 
   paintOffset() {

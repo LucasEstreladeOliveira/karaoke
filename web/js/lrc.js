@@ -78,7 +78,11 @@ export function toLrc({ title, artist, lines }) {
   if (title) out.push(`[ti:${title}]`);
   if (artist) out.push(`[ar:${artist}]`);
   for (const l of lines) {
-    out.push(l.time === null || l.time === undefined ? l.text : `[${formatStamp(l.time)}]${l.text}`);
+    if (l.time === null || l.time === undefined) { out.push(l.text); continue; }
+    // Word-by-word timing (enhanced LRC) is kept when every word has a time.
+    const timed = l.words?.length && l.words.every((w) => Number.isFinite(w.time));
+    const body = timed ? l.words.map((w) => `<${formatStamp(w.time)}>${w.text.trim()}`).join(' ') : l.text;
+    out.push(`[${formatStamp(l.time)}]${body}`);
   }
   return out.join('\n') + '\n';
 }

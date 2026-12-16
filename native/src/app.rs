@@ -112,6 +112,9 @@ impl KaraokeApp {
         apply_style(&cc.egui_ctx, &t);
 
         let lib = Library::open().expect("could not create the library folder");
+        for (moved, kept) in lib.dedupe() {
+            eprintln!("karaoke: \"{moved}\" duplicated \"{kept}\": moved to {}", lib.root.join(".trash").display());
+        }
         let settings = Settings::load();
         let engine = Engine::new(settings.output_device.as_deref(), settings.low_latency);
         engine.set_vocal(settings.vocal);

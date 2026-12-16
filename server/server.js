@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-// Karaoke server: song library, stem separation jobs (Demucs), lyrics lookup.
-// Zero npm dependencies: needs only Node 20+. Demucs is optional.
+// Karaoke server: song library, stem separation jobs (Demucs), lyrics lookup, automatic lyric
+// sync (Whisper). Zero npm dependencies: needs only Node 20+. Demucs and Whisper are optional.
 
 import http from 'node:http';
 import fs from 'node:fs';
@@ -10,6 +10,8 @@ import os from 'node:os';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { findWhisper } from '../scripts/sync/whisper.mjs';
+import { duplicateGroups, sameName, wantsAutoSync, lyricWords } from './library-tools.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const WEB = path.join(ROOT, 'web');
@@ -214,8 +216,186 @@ async function resumeQueue() {
       await setStems(s.id, { state: 'queued', progress: 0 });
       queue.push(s.id);
     }
+    if (s.sync?.state === 'running' || s.sync?.state === 'queued') {
+      await setSync(s.id, { state: 'queued', stage: null });
+      syncQueue.push(s.id);
+    }
   }
   pump();
+  pumpSync();
+}
+
+// ---------- Automatic lyric sync (Whisper) ----------
+// Runs scripts/sync-lyrics.mjs on a copy of the lyrics. The result is only used if the lyrics were
+// not changed while it ran, so edits made meanwhile always win.
+
+const SYNC_SCRIPT = path.join(ROOT, 'scripts', 'sync-lyrics.mjs');
+const syncQueue = [];
+let syncing = null; // { id, child }
+let whisper = null;
+let whisperChecked = 0;
+
+function whisperReady() {
+  if (!whisper || Date.now() - whisperChecked > 60_000) {
+    try { whisper = findWhisper(); } catch (e) { whisper = { error: e.message }; }
+    whisperChecked = Date.now();
+  }
+  return !whisper.error;
+}
+
+async function setSync(id, patch) {
+  const meta = await readMeta(id);
+  meta.sync = { ...(meta.sync || {}), ...patch };
+  await writeMeta(meta);
+  return meta;
+}
+
+async function queueSync(id) {
+  await setSync(id, { state: 'queued', stage: null, error: null, note: null });
+  if (!syncQueue.includes(id)) syncQueue.push(id);
+  pumpSync();
+}
+
+async function pumpSync() {
+  if (syncing) return;
+  const id = syncQueue.shift();
+  if (!id) return;
+  syncing = { id, child: null };
+  try { await runSync(id); }
+  catch (e) {
+    console.error(`[sync ${id}]`, e);
+    await setSync(id, { state: 'error', error: e.message }).catch(() => {});
+  }
+  finally { syncing = null; pumpSync(); }
+}
+
+const SYNC_STAGES = [
+  [/^Decoding/, 'reading the song'],
+  [/^Separating|^Vocals:/, 'finding the voice'],
+  [/^Running whisper/, 'listening to the singing'],
+  [/^Whisper heard|^Matched/, 'matching the words'],
+];
+
+async function runSync(id) {
+  const meta = await readMeta(id);
+  const dir = songDir(id);
+  const input = await readLyrics(id);
+  if (!lyricWords(input).length) { await setSync(id, { state: 'none' }); return; }
+  if (!whisperReady()) { await setSync(id, { state: 'error', error: 'Whisper is not installed. Run scripts/install-whisper.sh.' }); return; }
+
+  const tmp = await fsp.mkdtemp(path.join(os.tmpdir(), 'karaoke-autosync-'));
+  try {
+    const inFile = path.join(tmp, 'in.lrc'), outFile = path.join(tmp, 'out.lrc'), reportFile = path.join(tmp, 'report.json');
+    await fsp.writeFile(inFile, input);
+    const args = [SYNC_SCRIPT, '--audio', path.join(dir, meta.original), '--lyrics', inFile, '--out', outFile, '--report', reportFile];
+    const vocals = path.join(dir, 'vocals.mp3');
+    if (meta.stems?.state === 'done' && fs.existsSync(vocals)) args.push('--vocals', vocals);
+    await setSync(id, { state: 'running', stage: 'starting', error: null, note: null });
+    console.log(`[sync ${id}] ${meta.title}`);
+    const started = Date.now();
+    let tail = '';
+    const code = await new Promise((resolve) => {
+      const p = spawn(process.execPath, args, { stdio: ['ignore', 'ignore', 'pipe'] });
+      if (syncing) syncing.child = p;
+      p.stderr.on('data', (buf) => {
+        const text = buf.toString();
+        tail = (tail + text).slice(-3000);
+        for (const line of text.split('\n')) {
+          const stage = SYNC_STAGES.find(([re]) => re.test(line.replace(/^· /, '')));
+          if (stage) setSync(id, { stage: stage[1] }).catch(() => {});
+        }
+      });
+      p.on('error', (e) => { tail += `\n${e.message}`; resolve(-1); });
+      p.on('exit', (c, signal) => resolve(signal ? 'killed' : c));
+    });
+    if (code === 'killed') return; // cancelled (song deleted)
+    if (code !== 0) {
+      const last = tail.trim().split('\n').filter((l) => !l.startsWith('· ')).slice(-2).join(' ') || `exit ${code}`;
+      await setSync(id, { state: 'error', stage: null, error: `Sync failed: ${last.replace(/^sync-lyrics: /, '')}` });
+      return;
+    }
+
+    const report = JSON.parse(await fsp.readFile(reportFile, 'utf8'));
+    const result = await fsp.readFile(outFile, 'utf8');
+    if ((await readLyrics(id)) !== input) {
+      // Edited meanwhile: their version wins. A new sync may already be queued for it.
+      if (!syncQueue.includes(id)) await setSync(id, { state: 'skipped', stage: null, note: 'The lyrics were edited while syncing, so the result was not used.' });
+      return;
+    }
+    const s = report.stats || {};
+    const hadTimes = /\[\d+:\d+/.test(input);
+    if (report.method === 'whisper' && hadTimes && s.lines && s.whisper < s.lines * 0.4) {
+      await setSync(id, { state: 'weak', stage: null, note: `Whisper recognised only ${s.whisper} of ${s.lines} lines, so the original timing was kept.` });
+      return;
+    }
+    await fsp.writeFile(path.join(dir, 'lyrics.before-autosync.lrc'), input);
+    await fsp.writeFile(path.join(dir, 'lyrics.lrc'), result);
+    const after = await readMeta(id);
+    after.offset = 0; // the new timestamps match the recording
+    after.sync = { state: 'done', at: new Date().toISOString(), seconds: Math.round((Date.now() - started) / 1000), lines: s.lines, heard: s.whisper, lang: report.lang };
+    await writeMeta(after);
+    console.log(`[sync ${id}] done in ${after.sync.seconds}s: ${s.whisper}/${s.lines} lines heard`);
+  } finally {
+    await fsp.rm(tmp, { recursive: true, force: true });
+  }
+}
+
+// ---------- Duplicates ----------
+
+async function sameFile(a, b) {
+  const [x, y] = await Promise.all([fsp.readFile(a), fsp.readFile(b)]);
+  return x.equals(y);
+}
+
+/** The song already in the library that `file` (with this title and artist) duplicates, if any. */
+async function findDuplicate(file, title, artist, exceptId) {
+  const size = (await fsp.stat(file)).size;
+  for (const s of await listSongs()) {
+    if (s.id === exceptId) continue;
+    if (sameName({ title, artist }, s)) return s;
+    const other = path.join(songDir(s.id), s.original);
+    try { if ((await fsp.stat(other)).size === size && await sameFile(file, other)) return s; } catch { /* missing file */ }
+  }
+  return null;
+}
+
+/**
+ * Merge duplicate songs: keep the most complete copy (lyrics, stems, scores), carry over what only
+ * the others had, and move the others to <library>/.trash, so nothing is lost.
+ */
+async function dedupeLibrary() {
+  const songs = [];
+  for (const s of await listSongs()) {
+    const dir = songDir(s.id);
+    let size = 0;
+    try { size = (await fsp.stat(path.join(dir, s.original))).size; } catch { /* missing */ }
+    const lyrics = await readLyrics(s.id);
+    songs.push({ ...s, size, wordTimed: /<\d+:\d+/.test(lyrics), hasMelody: fs.existsSync(path.join(dir, 'melody.json')) });
+  }
+  const same = new Set();
+  for (let i = 0; i < songs.length; i++) for (let j = i + 1; j < songs.length; j++) {
+    const a = songs[i], b = songs[j];
+    if (a.size && a.size === b.size && await sameFile(path.join(songDir(a.id), a.original), path.join(songDir(b.id), b.original)).catch(() => false)) {
+      same.add(`${a.id}|${b.id}`);
+    }
+  }
+  const groups = duplicateGroups(songs, (a, b) => same.has(`${a.id}|${b.id}`) || same.has(`${b.id}|${a.id}`));
+  const trash = path.join(LIBRARY, '.trash');
+  for (const { keep, drop } of groups) {
+    if ([keep, ...drop].some((s) => s.stems?.state === 'running' || s.sync?.state === 'running')) continue;
+    const meta = await readMeta(keep.id);
+    for (const d of drop) {
+      if (!meta.artist && d.artist) meta.artist = d.artist;
+      if (d.bestScore && (!meta.bestScore || d.bestScore.score > meta.bestScore.score)) meta.bestScore = d.bestScore;
+      if (d.lastScore && (!meta.lastScore || d.lastScore.at > meta.lastScore.at)) meta.lastScore = d.lastScore;
+      for (const q of [queue, syncQueue]) { const i = q.indexOf(d.id); if (i >= 0) q.splice(i, 1); }
+      await fsp.mkdir(trash, { recursive: true });
+      await fsp.rename(songDir(d.id), path.join(trash, d.id));
+      console.log(`[dedupe] "${d.title}" (${d.id}) duplicated "${keep.title}" (${keep.id}): moved to ${path.join(trash, d.id)}`);
+    }
+    await writeMeta(meta);
+  }
+  return groups;
 }
 
 // ---------- HTTP helpers ----------
@@ -273,7 +453,7 @@ async function handleApi(req, res, url) {
 
   if (parts[0] === 'status' && req.method === 'GET') {
     const bin = await findDemucs();
-    return send(res, 200, { demucs: !!bin, model: MODEL, library: LIBRARY, platform: process.platform, queue: queue.length + (working ? 1 : 0) });
+    return send(res, 200, { demucs: !!bin, whisper: whisperReady(), model: MODEL, library: LIBRARY, platform: process.platform, queue: queue.length + (working ? 1 : 0) });
   }
 
   if (parts[0] === 'lyrics' && parts[1] === 'search' && req.method === 'GET') {
@@ -335,15 +515,22 @@ async function handleApi(req, res, url) {
       }
       await writeMeta(meta);
       if (typeof body.lyrics === 'string') {
-        await fsp.writeFile(path.join(songDir(id), 'lyrics.lrc'), body.lyrics.slice(0, 500_000));
+        const before = await readLyrics(id);
+        const next = body.lyrics.slice(0, 500_000);
+        await fsp.writeFile(path.join(songDir(id), 'lyrics.lrc'), next);
+        // New lyrics (first ones, or different ones): sync them to the recording in the background.
+        if (body.autoSync !== false && wantsAutoSync(before, next) && whisperReady()) await queueSync(id);
       }
       const lyrics = await readLyrics(id);
-      return send(res, 200, { ...publicSong(meta, lyrics), lyrics });
+      return send(res, 200, { ...publicSong(await readMeta(id), lyrics), lyrics });
     }
     if (req.method === 'DELETE') {
       const qi = queue.indexOf(id);
       if (qi >= 0) queue.splice(qi, 1);
       if (meta.stems?.state === 'running') return send(res, 409, { error: 'Wait for separation to finish first' });
+      const si = syncQueue.indexOf(id);
+      if (si >= 0) syncQueue.splice(si, 1);
+      if (syncing?.id === id) syncing.child?.kill();
       await fsp.rm(songDir(id), { recursive: true, force: true });
       return send(res, 200, { ok: true });
     }
@@ -357,6 +544,14 @@ async function handleApi(req, res, url) {
     await setStems(id, { state: 'queued', progress: 0, error: null });
     enqueue(id);
     return send(res, 202, { ok: true });
+  }
+
+  // /api/songs/:id/sync  (time the lyrics to the recording with Whisper)
+  if (parts[2] === 'sync' && req.method === 'POST') {
+    if (!whisperReady()) return send(res, 409, { error: 'Whisper is not installed. Run scripts/install-whisper.sh, then try again.' });
+    if (!lyricWords(await readLyrics(id)).length) return send(res, 400, { error: 'Add the lyrics first' });
+    if (syncing?.id !== id) await queueSync(id);
+    return send(res, 202, publicSong(await readMeta(id), await readLyrics(id)));
   }
 
   // /api/songs/:id/melody  (reference pitch track for scoring, shared with the Linux app)
@@ -423,10 +618,17 @@ async function createSong(req, res, url) {
   }
 
   const guess = guessTitle(filename);
+  const title = url.searchParams.get('title') || guess.title;
+  const artist = url.searchParams.get('artist') ?? guess.artist;
+  const dup = await findDuplicate(target, title, artist, id);
+  if (dup) {
+    await fsp.rm(dir, { recursive: true, force: true });
+    return send(res, 200, { ...publicSong(dup, await readLyrics(dup.id)), duplicate: true });
+  }
   const meta = {
     id,
-    title: url.searchParams.get('title') || guess.title,
-    artist: url.searchParams.get('artist') ?? guess.artist,
+    title,
+    artist,
     original,
     offset: 0,
     createdAt: new Date().toISOString(),
@@ -469,5 +671,10 @@ server.listen(PORT, HOST, async () => {
   console.log(`Library: ${LIBRARY}`);
   const bin = await findDemucs(true);
   console.log(bin ? `Vocal separation: Demucs (${bin}, model ${MODEL})` : 'Vocal separation: Demucs not found, using in-browser vocal reduction');
-  resumeQueue().catch((e) => console.error(e));
+  console.log(whisperReady() ? `Lyric sync: Whisper (${path.basename(whisper.model)})` : 'Lyric sync: Whisper not found (scripts/install-whisper.sh)');
+  dedupeLibrary()
+    .then((g) => g.length && console.log(`[dedupe] merged ${g.length} duplicate song${g.length > 1 ? 's' : ''}`))
+    .catch((e) => console.error('[dedupe]', e))
+    .then(() => resumeQueue())
+    .catch((e) => console.error(e));
 });

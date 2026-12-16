@@ -330,3 +330,11 @@ input[type="range"] { accent-color: var(--accent); }
 .level-pick button { border: 0; background: none; color: var(--text); font: inherit; font-size: 13px; padding: 5px 12px; border-radius: 7px; cursor: pointer; }
 .level-pick button:hover { background: #ffffff10; }
 .level-pick button.on { background: var(--accent); color: var(--accent-ink); font-weight: 700; }
+
+/* Automatic lyric sync */
+.sync-tag { font-size: 12px; padding: 3px 10px; border-radius: 999px; cursor: help; color: var(--accent, #8ab4ff); background: color-mix(in srgb, currentColor 14%, transparent); animation: sync-pulse 1.6s ease-in-out infinite; }
+.ed-autonote { font-size: 13px; margin: 0 0 10px; padding: 8px 12px; border-radius: 8px; color: var(--muted); background: color-mix(in srgb, var(--muted) 10%, transparent); }
+.ed-autonote.busy { animation: sync-pulse 1.6s ease-in-out infinite; }
+.ed-autonote.err { color: var(--err, #ff6b6b); background: color-mix(in srgb, var(--err, #ff6b6b) 12%, transparent); }
+@keyframes sync-pulse { 50% { opacity: .55; } }
+@media (prefers-reduced-motion: reduce) { .sync-tag, .ed-autonote.busy { animation: none; } }
