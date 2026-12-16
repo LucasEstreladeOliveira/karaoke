@@ -37,6 +37,15 @@ export function findWhisper(modelArg) {
   return { bin, model };
 }
 
+/** whisper.cpp's HTTP server (keeps the model loaded, for checking sung words live), or null. */
+export function findWhisperServer() {
+  if (process.env.KARAOKE_WHISPER_SERVER) return process.env.KARAOKE_WHISPER_SERVER;
+  const w = findWhisper();
+  if (w.error) return null;
+  const sibling = path.join(path.dirname(w.bin), 'whisper-server');
+  return (path.isAbsolute(w.bin) && fs.existsSync(sibling) ? sibling : null) || which('whisper-server');
+}
+
 /** The lyrics as a recognition hint: Whisper then expects these words and spellings. */
 export function promptFrom(lines, max = 600) {
   const seen = new Set(), parts = [];

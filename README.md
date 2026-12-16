@@ -46,6 +46,8 @@ Open **Mic & score** in the sing view and pick your setup:
 | Timing | 20% | Starting each phrase within 0.15 s of the original gets full credit, fading to none at 0.4 s. |
 | Coverage | 15% | How much of the sung part you actually sang. |
 
+**Words (with Whisper installed).** Each line you sing is recorded from the mic and sent to Whisper on this computer (`whisper-server`, started on first use and stopped after 10 idle minutes), which says what words it heard. They're compared with the lyric line, forgiving accents and near misses. Words then count for 20% (Pitch 50%, Timing 15%, Coverage 15%), once at least 40% of the lines have been checked. Each line takes Whisper a few seconds; if it falls behind, lines are skipped rather than delaying the score. Turn it off with *Check the words I sing* in Mic & score. With the *This computer* setup, echo cancellation keeps the singer on the speakers out of the mic. With the home theater, keep the guide vocal low, or its words could count for you.
+
 Pauses never count, and parts you skip aren't held against you. Only the melody inside the lyric lines is scored, so intros, solos and beats between lines never count against you.
 
 Pick a difficulty in **Mic & score**. The note bars in the pitch lane get thinner on harder levels, showing how close you must sing:

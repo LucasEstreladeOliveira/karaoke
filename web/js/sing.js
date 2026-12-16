@@ -8,6 +8,11 @@ import { Mic, SETUPS } from './mic.js';
 import { Scorer, pitchCredit, LEVELS } from './score.js';
 import { notesFromMelody, gateMelody, MELODY_ALGO } from './pitch.js';
 import { revealScore, CHEERS } from './reveal.js';
+import { LineRecorder, wav16k } from './listen.js';
+import { wordCredit } from './words.js';
+
+const WORDS_TAIL = 0.6;    // keep recording this long after a line ends (singers run late)
+const WORDS_BACKLOG = 3;   // lines waiting for Whisper before new ones are skipped
 
 const LANE_PAST = 2.5;    // seconds of history in the pitch lane
 const LANE_FUTURE = 4;    // seconds of upcoming notes
@@ -25,6 +30,10 @@ export class SingView {
     this.notes = [];
     this.scorer = null;
     this.lastSongT = null;
+    this.recorder = null;      // mic recording for the word check (Whisper)
+    this.wordJobs = new Set();
+    this.wordsSent = new Set();
+    this.wordsAvailable = false;
 
     root.innerHTML = `
       <div class="sing-bg" aria-hidden="true"></div>
@@ -87,6 +96,7 @@ export class SingView {
           <div class="mic-opts">
             <label class="check"><input type="checkbox" class="opt-scoring"> Score my singing</label>
             <label class="check"><input type="checkbox" class="opt-lane"> Show the pitch lane</label>
+            <label class="check opt-words-wrap" hidden title="Each line you sing is sent to Whisper on this computer, which checks the words. They count for 20% of the score."><input type="checkbox" class="opt-words"> Check the words I sing (Whisper)</label>
             <label class="check opt-monitor-wrap"><input type="checkbox" class="opt-monitor"> Hear my voice through the speakers</label>
           </div>
           <div class="level-row">
@@ -149,6 +159,7 @@ export class SingView {
     };
     bind('.opt-scoring', 'scoring', () => this.resetScore());
     bind('.opt-lane', 'lane');
+    bind('.opt-words', 'words');
     this.root.querySelectorAll('[data-level]').forEach((b) => {
       b.onclick = () => { this.mic.set('level', b.dataset.level); this.resetScore(); this.paintMicPanel(); };
     });
@@ -234,10 +245,18 @@ export class SingView {
     this.paintMicPanel();
     this.wake();
     this.prepareMelody(s.id);
+    api.status().then((st) => {
+      if (this.song?.id !== id) return;
+      this.wordsAvailable = !!st.words;
+      this.paintMicPanel();
+    }).catch(() => {});
   }
 
   hide() {
     cancelAnimationFrame(this.raf);
+    this.recorder?.stop();
+    this.wordJobs.clear();
+    this.wordsWarm = false;
     clearTimeout(this.syncTimer);
     this.engine._splitWorker?.terminate();
     this.engine.stop();
@@ -305,6 +324,7 @@ export class SingView {
    */
   resetScore() {
     this.lastSongT = null;
+    this.wordsSent = new Set();
     this.scorer = null;
     this.notes = [];
     this.laneLines = [];
@@ -337,6 +357,7 @@ export class SingView {
     if (panelOpen) this.paintMeter();
     const songT = t - this.mic.scoreDelay;
     this.scorer.push(songT, midi);
+    this.checkWords(songT);
     if (this.lastSongT != null) {
       for (const ev of this.scorer.advance(this.lastSongT, songT)) this.popRating(ev);
     }
@@ -353,12 +374,61 @@ export class SingView {
     this.popTimer = setTimeout(() => { el.className = 'rating-pop'; }, 1400);
   }
 
-  finishScore() {
+  // ------------------------------------------------------------ word check (Whisper)
+
+  /** Record the mic for the word check when it is wanted and possible. */
+  armWords() {
+    const on = this.wordsAvailable && this.mic.settings.words !== false && this.mic.on && this.scoringActive;
+    if (!on) { this.recorder?.stop(); return; }
+    if (!this.wordsWarm) { this.wordsWarm = true; api.warmWords().catch(() => {}); }
+    const ctx = this.engine.ctx;
+    this.recorder ??= new LineRecorder(ctx, this.mic.tap,
+      (ctxT) => (this.engine.playing ? this.engine.currentTime - (ctx.currentTime - ctxT) - this.mic.inputDelay : null));
+    this.recorder.start().catch((e) => { console.warn('Word check unavailable:', e); this.wordsAvailable = false; });
+  }
+
+  /** Send each line that has just been sung to Whisper, and score its words. */
+  checkWords(songT) {
+    if (!this.recorder?.node || !this.scorer) return;
+    const scorer = this.scorer;
+    this.laneLines.forEach((l, k) => {
+      if (this.wordsSent.has(k) || songT < l.end + WORDS_TAIL) return;
+      this.wordsSent.add(k);
+      if (!scorer.lineHeard(k)) return; // skipped by seeking: not judged
+      if (scorer.lineSung(k) < 0.15) { scorer.setWords(k, 0); return; } // nothing sung
+      if (this.wordJobs.size >= WORDS_BACKLOG) return; // Whisper is behind: skip, don't lag
+      // A little before and after the line, but not into its neighbours (Whisper may follow them).
+      const prev = this.laneLines[k - 1], next = this.laneLines[k + 1];
+      const a = Math.max(l.start - 0.3, prev ? prev.end - 0.1 : -Infinity);
+      const b = Math.min(l.end + WORDS_TAIL, next ? next.start + 0.15 : Infinity, a + 10);
+      const x = this.recorder.slice(a, b);
+      if (!x) return;
+      const job = api.hear(this.song.id, wav16k(x))
+        .then((r) => scorer.setWords(k, wordCredit(l.text, r.text).credit))
+        .catch(() => {})
+        .finally(() => this.wordJobs.delete(job));
+      this.wordJobs.add(job);
+    });
+  }
+
+  async finishScore() {
     if (!this.scorer || !this.scoringActive) return;
-    this.scorer.advance(this.lastSongT ?? 0, this.engine.duration + 1);
-    const r = this.scorer.result();
+    const scorer = this.scorer;
+    scorer.advance(this.lastSongT ?? 0, this.engine.duration + 1);
+    if (this.recorder?.node) {
+      this.checkWords(this.engine.duration + 10); // the last lines
+      if (this.wordJobs.size) {
+        // Give Whisper a few seconds for the last lines, behind the opening of the score card.
+        const card = this.$('.score-card');
+        card.innerHTML = '<div class="sc-box" data-stage="tease"><p class="sc-tease">And your score is<span class="dots"><i>.</i><i>.</i><i>.</i></span></p></div>';
+        card.hidden = false;
+        await Promise.race([Promise.allSettled([...this.wordJobs]), new Promise((r) => setTimeout(r, 8000))]);
+        if (this.scorer !== scorer) { card.hidden = true; return; }
+      }
+    }
+    const r = scorer.result();
     this.lastSongT = null;
-    if (r.frames < 100) return; // under ~2 s of melody heard: not worth a card
+    if (r.frames < 100) { this.$('.score-card').hidden = true; return; } // under ~2 s of melody heard
     const prevBest = this.song.bestScore?.score ?? null;
     api.update(this.song.id, { lastScore: { score: r.score, grade: r.grade, level: this.mic.settings.level } })
       .then((u) => { this.song.bestScore = u.bestScore; })
@@ -381,9 +451,10 @@ export class SingView {
         <div class="sc-main"><span class="sc-grade g-${r.grade}">${r.grade}</span><span class="sc-score">0</span></div>
         <p class="sc-cheer g-${r.grade}">${CHEERS[r.grade]}</p>
         ${newBest ? '<p class="sc-best">New best!</p>' : `<p class="sc-prev">Best ${prevBest}</p>`}
-        ${bar('Pitch', r.pitch, '65%')}
-        ${bar('Timing', r.timing, '20%')}
-        ${bar('Coverage', r.coverage, '15%')}
+        ${bar('Pitch', r.pitch, pct(r.weights.pitch))}
+        ${r.words != null ? bar('Words', r.words, pct(r.weights.words)) : ''}
+        ${bar('Timing', r.timing, pct(r.weights.timing))}
+        ${bar('Coverage', r.coverage, pct(r.weights.coverage))}
         <div class="sc-more">
         <p class="sc-facts">
           ${r.bestStreak >= 2 ? `Longest streak: ${r.bestStreak} lines` : ''}
@@ -598,6 +669,9 @@ export class SingView {
       : 'Pick your USB mic. Music from the speakers is filtered out of the mic. With headphones you can also hear yourself with echo.';
     this.$('.opt-scoring').checked = s.scoring;
     this.$('.opt-lane').checked = s.lane;
+    this.$('.opt-words').checked = s.words !== false;
+    this.$('.opt-words-wrap').hidden = !this.wordsAvailable;
+    this.armWords();
     this.root.querySelectorAll('[data-level]').forEach((b) => {
       const on = b.dataset.level === s.level;
       b.classList.toggle('on', on);

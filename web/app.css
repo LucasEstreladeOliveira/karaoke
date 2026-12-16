@@ -243,7 +243,14 @@ input[type="range"] { accent-color: var(--accent); }
   background: #0006; border: 1px solid #ffffff14; border-radius: 14px; }
 .sing.with-lane .stage { top: 24vh; bottom: 6vh; }
 .sing.with-lane .ln.cur { font-size: clamp(28px, 4.6vw, 76px); }
-.sing.with-lane 
+/* With the lane, the song title and the countdown get their own row above the lyrics instead of
+   floating over them. The row keeps its height, so the lyrics never jump. */
+.sing.with-lane .stage { grid-template-rows: 13vh 1fr; place-items: center; }
+.sing.with-lane .stage-lines { grid-row: 2; grid-column: 1; }
+.sing.with-lane .stage-break, .sing.with-lane .countdown { position: static; transform: none; grid-row: 1; grid-column: 1; align-self: center; }
+.sing.with-lane .stage-break b { font-size: clamp(22px, min(3vw, 5vh), 48px); }
+.sing.with-lane .stage-break span { font-size: clamp(14px, min(1.6vw, 2.6vh), 24px); }
+.sing.with-lane .stage-break .note { font-size: clamp(26px, 4vh, 40px); }
 .rating-pop { position: absolute; z-index: 3; left: 50%; top: 40vh; transform: translate(-50%, 0); pointer-events: none;
   font: 800 clamp(26px, 3.4vw, 54px)/1 var(--lyric); letter-spacing: -.01em; opacity: 0; text-shadow: 0 4px 24px #000a; }
 .rating-pop small { font-size: .5em; margin-left: .3em; color: var(--text); opacity: .8; }

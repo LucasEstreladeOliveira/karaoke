@@ -10,7 +10,8 @@ import os from 'node:os';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { findWhisper } from '../scripts/sync/whisper.mjs';
+import { findWhisper, findWhisperServer } from '../scripts/sync/whisper.mjs';
+import { detectLanguage } from '../scripts/sync/lang.mjs';
 import { duplicateGroups, sameName, wantsAutoSync, lyricWords } from './library-tools.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -340,6 +341,59 @@ async function runSync(id) {
   }
 }
 
+// ---------- Live word check (whisper-server) ----------
+// While someone sings, the page sends each lyric line it recorded from the mic; whisper.cpp's
+// server (model loaded once) says what words it heard. Started on first use, stopped when idle.
+
+const HEAR_PORT = Number(process.env.KARAOKE_WHISPER_PORT) || PORT + 3;
+const HEAR_IDLE_MS = 10 * 60_000;
+let hear = null; // { proc, ready: Promise<boolean>, lastUse }
+let hearBin;
+
+function hearAvailable() {
+  if (!whisperReady()) return false;
+  if (hearBin === undefined) hearBin = findWhisperServer();
+  return !!hearBin;
+}
+
+function startHear() {
+  if (hear) { hear.lastUse = Date.now(); return hear.ready; }
+  if (!hearAvailable()) return Promise.resolve(false);
+  // -ac 512: a 10 s audio window instead of Whisper's usual 30 s, about 10× faster for one line.
+  const args = ['-m', whisper.model, '--host', '127.0.0.1', '--port', String(HEAR_PORT), '-t', String(Math.max(2, os.cpus().length - 2)), '-nt', '-ac', '512'];
+  console.log(`[words] starting ${hearBin} on port ${HEAR_PORT}`);
+  const proc = spawn(hearBin, args, { stdio: 'ignore' });
+  const me = { proc, lastUse: Date.now() };
+  hear = me;
+  proc.on('exit', () => { if (hear === me) hear = null; });
+  proc.on('error', (e) => { console.error('[words]', e.message); if (hear === me) hear = null; });
+  me.ready = (async () => {
+    for (let i = 0; i < 120 && hear === me; i++) {
+      try { if ((await fetch(`http://127.0.0.1:${HEAR_PORT}/`, { signal: AbortSignal.timeout(1000) })).ok) return true; } catch { /* starting */ }
+      await new Promise((r) => setTimeout(r, 500));
+    }
+    if (hear === me) { proc.kill(); hear = null; } // never came up: try again next time
+    return false;
+  })();
+  return me.ready;
+}
+
+setInterval(() => {
+  if (hear && Date.now() - hear.lastUse > HEAR_IDLE_MS) { console.log('[words] idle: stopping whisper-server'); hear.proc.kill(); hear = null; }
+}, 60_000).unref();
+for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => { hear?.proc.kill(); process.exit(0); });
+
+async function readBody(req, limit) {
+  const chunks = [];
+  let size = 0;
+  for await (const c of req) {
+    size += c.length;
+    if (size > limit) throw Object.assign(new Error('Body too large'), { status: 413 });
+    chunks.push(c);
+  }
+  return Buffer.concat(chunks);
+}
+
 // ---------- Duplicates ----------
 
 async function sameFile(a, b) {
@@ -453,7 +507,7 @@ async function handleApi(req, res, url) {
 
   if (parts[0] === 'status' && req.method === 'GET') {
     const bin = await findDemucs();
-    return send(res, 200, { demucs: !!bin, whisper: whisperReady(), model: MODEL, library: LIBRARY, platform: process.platform, queue: queue.length + (working ? 1 : 0) });
+    return send(res, 200, { demucs: !!bin, whisper: whisperReady(), words: hearAvailable(), model: MODEL, library: LIBRARY, platform: process.platform, queue: queue.length + (working ? 1 : 0) });
   }
 
   if (parts[0] === 'lyrics' && parts[1] === 'search' && req.method === 'GET') {
@@ -479,6 +533,13 @@ async function handleApi(req, res, url) {
     } catch (e) {
       return send(res, 502, { error: `Could not reach LRCLIB: ${e.message}` });
     }
+  }
+
+  // /api/words/warm: start Whisper's server now, so the first sung line isn't slow.
+  if (parts[0] === 'words' && parts[1] === 'warm' && req.method === 'POST') {
+    if (!hearAvailable()) return send(res, 200, { ok: false });
+    startHear();
+    return send(res, 202, { ok: true });
   }
 
   if (parts[0] !== 'songs') return send(res, 404, { error: 'Unknown endpoint' });
@@ -552,6 +613,27 @@ async function handleApi(req, res, url) {
     if (!lyricWords(await readLyrics(id)).length) return send(res, 400, { error: 'Add the lyrics first' });
     if (syncing?.id !== id) await queueSync(id);
     return send(res, 202, publicSong(await readMeta(id), await readLyrics(id)));
+  }
+
+  // /api/songs/:id/hear  (body: a WAV of one sung line from the mic → the words Whisper heard)
+  if (parts[2] === 'hear' && req.method === 'POST') {
+    const wav = await readBody(req, 4_000_000);
+    if (!hearAvailable()) return send(res, 409, { error: 'Whisper is not installed' });
+    if (!(await startHear())) return send(res, 503, { error: 'Whisper is still starting' });
+    hear.lastUse = Date.now();
+    const lang = meta.sync?.lang && meta.sync.lang !== 'auto' ? meta.sync.lang : detectLanguage(await readLyrics(id));
+    const form = new FormData();
+    form.append('file', new Blob([wav], { type: 'audio/wav' }), 'line.wav');
+    form.append('response_format', 'json');
+    form.append('temperature', '0');
+    form.append('language', lang || 'auto');
+    try {
+      const r = await fetch(`http://127.0.0.1:${HEAR_PORT}/inference`, { method: 'POST', body: form, signal: AbortSignal.timeout(30_000) });
+      const out = await r.json();
+      return send(res, 200, { text: String(out.text || '').trim(), lang });
+    } catch (e) {
+      return send(res, 502, { error: `Whisper did not answer: ${e.message}` });
+    }
   }
 
   // /api/songs/:id/melody  (reference pitch track for scoring, shared with the Linux app)

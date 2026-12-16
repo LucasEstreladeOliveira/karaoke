@@ -4,10 +4,14 @@
 //   Timing   20%  phrase starts close to the original = full credit, fading to none later.
 //   How close is "close" depends on the difficulty level (LEVELS).
 //   Coverage 15%  share of the sung part where you were singing at all.
+// With Whisper on the server, the words sung are checked line by line too, and the weights become
+//   Pitch 50% · Words 20% · Timing 15% · Coverage 15%.
 // Only parts of the song you actually played through are scored; pauses never count.
-// Mirrors native/src/score.rs.
+// Mirrors native/src/score.rs (which has no word check yet).
 
 const W_PITCH = 0.65, W_TIMING = 0.2, W_COVER = 0.15;
+export const WEIGHTS = { pitch: W_PITCH, timing: W_TIMING, coverage: W_COVER, words: 0 };
+export const WEIGHTS_WITH_WORDS = { pitch: 0.5, timing: 0.15, coverage: 0.15, words: 0.2 };
 const ONSET_GAP = 8;       // frames of silence before a phrase start (160 ms)
 const ONSET_WINDOW = 20;   // look ±400 ms for the singer's start
 
@@ -65,6 +69,32 @@ export class Scorer {
     this.streak = 0;
     this.bestStreak = 0;
     this.lineResults = [];
+    this.wordCredits = new Map(); // line index → 0..1, from Whisper
+  }
+
+  /** Words credit for a line (0..1), when Whisper has listened to it. */
+  setWords(index, credit) {
+    if (index >= 0 && index < this.lines.length && Number.isFinite(credit)) this.wordCredits.set(index, Math.max(0, Math.min(1, credit)));
+  }
+
+  /** Share of this line's melody where the singer was singing at all (0..1). */
+  lineSung(index) {
+    const l = this.lines[index];
+    if (!l) return 0;
+    const a = Math.max(0, Math.floor(l.start / this.hop)), b = Math.min(this.n, Math.ceil(l.end / this.hop));
+    let ref = 0, sung = 0;
+    for (let i = a; i < b; i++) if (this.ref[i] > 0) { ref++; if (this.sung[i] > 0) sung++; }
+    return ref ? sung / ref : 0;
+  }
+
+  /** Did playback pass most of this line (so it is fair to judge it)? */
+  lineHeard(index) {
+    const l = this.lines[index];
+    if (!l) return false;
+    const a = Math.max(0, Math.floor(l.start / this.hop)), b = Math.min(this.n, Math.ceil(l.end / this.hop));
+    let h = 0;
+    for (let i = a; i < b; i++) h += this.heard[i];
+    return b > a && h >= (b - a) * 0.8;
   }
 
   /** Record what the singer was doing at song time t (midi or null). */
@@ -142,10 +172,15 @@ export class Scorer {
     const pitch = frames ? credit / frames : 0;
     const coverage = frames ? sung / frames : 0;
     const timing = done.length ? done.reduce((s, o) => s + o.credit, 0) / done.length : coverage;
-    const score = Math.round(100 * (W_PITCH * pitch + W_TIMING * timing + W_COVER * coverage));
+    // Words only count once enough lines were checked, so a few misheard lines can't swing it.
+    const checked = [...this.wordCredits.values()];
+    const judged = this.lines.filter((l, k) => this.lineHeard(k)).length;
+    const words = checked.length >= Math.max(3, judged * 0.4) ? checked.reduce((s, x) => s + x, 0) / checked.length : null;
+    const w = words == null ? WEIGHTS : WEIGHTS_WITH_WORDS;
+    const score = Math.round(100 * (w.pitch * pitch + w.timing * timing + w.coverage * coverage + w.words * (words ?? 0)));
     const lines = [...this.lineResults].sort((x, y) => y.accuracy - x.accuracy);
     return {
-      score, grade: grade(score), pitch, timing, coverage, frames,
+      score, grade: grade(score), pitch, timing, coverage, frames, words, weights: w, wordsChecked: checked.length,
       keyShift: this.easy ? Math.round(this.keyShift) : 0,
       bestStreak: this.bestStreak,
       bestLine: lines[0] ?? null,
