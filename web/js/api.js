@@ -46,6 +46,28 @@ export function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 }
 
+/**
+ * A background lyric sync's progress for display: { pct, left } or null when not running.
+ * Whisper reports progress in steps of ~30 s of audio, so the figure moves on between reports at
+ * the pace of the current step, and the time left comes from that pace too.
+ */
+export function syncProgress(sync, now = Date.now()) {
+  if (sync?.state !== 'running') return null;
+  const p = Number(sync.progress) || 0;
+  const at = Date.parse(sync.progressAt) || now;
+  const paceAt = Date.parse(sync.paceAt) || Date.parse(sync.stageAt) || Date.parse(sync.startedAt) || now;
+  const from = Number(sync.paceFrom ?? sync.stageFrom) || 0;
+  const rate = p - from > 0.01 && at > paceAt ? (p - from) / (at - paceAt) : 0; // per ms
+  const shown = rate ? Math.min(p + rate * (now - at), p + 0.08, 0.99) : p;
+  let left = '';
+  // Only once Whisper (the long step, from 15%) is under way: the early steps are much faster.
+  if (rate && shown >= 0.2 && shown < 0.99) {
+    const secs = (1 - shown) / rate / 1000;
+    left = secs < 45 ? 'less than a minute left' : `about ${Math.round(secs / 60)} min left`;
+  }
+  return { pct: Math.floor(shown * 100), left };
+}
+
 export function fmtTime(t) {
   if (!Number.isFinite(t)) return '0:00';
   t = Math.max(0, t);

@@ -12,6 +12,8 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { findWhisper, findWhisperServer } from '../scripts/sync/whisper.mjs';
 import { detectLanguage } from '../scripts/sync/lang.mjs';
+import { readTags } from './tags.mjs';
+import { lookupSong, fetchImage } from './metadata.mjs';
 import { duplicateGroups, sameName, wantsAutoSync, lyricWords } from './library-tools.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -26,7 +28,7 @@ const AUDIO_EXT = new Set(['.mp3', '.wav', '.flac', '.ogg', '.m4a', '.aac', '.op
 const MIME = {
   '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
   '.css': 'text/css; charset=utf-8', '.json': 'application/json', '.svg': 'image/svg+xml',
-  '.png': 'image/png', '.ico': 'image/x-icon', '.webmanifest': 'application/manifest+json',
+  '.png': 'image/png', '.jpg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif', '.ico': 'image/x-icon', '.webmanifest': 'application/manifest+json',
   '.mp3': 'audio/mpeg', '.wav': 'audio/wav', '.flac': 'audio/flac', '.ogg': 'audio/ogg',
   '.m4a': 'audio/mp4', '.aac': 'audio/aac', '.opus': 'audio/ogg', '.webm': 'audio/webm',
   '.lrc': 'text/plain; charset=utf-8',
@@ -114,6 +116,7 @@ function publicSong(meta, lyrics) {
   return {
     ...meta,
     lyricsState: !lyrics.trim() ? 'none' : hasTimestamps ? 'synced' : 'plain',
+    coverUrl: meta.cover ? `/api/songs/${meta.id}/cover?v=${encodeURIComponent(meta.detailsAt || '')}` : null,
     audio: {
       original: `/api/songs/${meta.id}/audio/original`,
       instrumental: meta.stems?.state === 'done' ? `/api/songs/${meta.id}/audio/instrumental` : null,
@@ -288,27 +291,47 @@ async function runSync(id) {
   try {
     const inFile = path.join(tmp, 'in.lrc'), outFile = path.join(tmp, 'out.lrc'), reportFile = path.join(tmp, 'report.json');
     await fsp.writeFile(inFile, input);
-    const args = [SYNC_SCRIPT, '--audio', path.join(dir, meta.original), '--lyrics', inFile, '--out', outFile, '--report', reportFile];
+    const args = [SYNC_SCRIPT, '--audio', path.join(dir, meta.original), '--lyrics', inFile, '--out', outFile, '--report', reportFile, '--progress'];
     const vocals = path.join(dir, 'vocals.mp3');
     if (meta.stems?.state === 'done' && fs.existsSync(vocals)) args.push('--vocals', vocals);
-    await setSync(id, { state: 'running', stage: 'starting', error: null, note: null });
+    const now = new Date().toISOString();
+    await setSync(id, { state: 'running', stage: 'starting', progress: 0, startedAt: now, progressAt: now, stageAt: now, stageFrom: 0, error: null, note: null });
     console.log(`[sync ${id}] ${meta.title}`);
     const started = Date.now();
     let tail = '';
+    let writes = Promise.resolve(); // status updates, one after another, all before the result
+    let progress = 0, stageName = 'starting', paced = false;
     const code = await new Promise((resolve) => {
       const p = spawn(process.execPath, args, { stdio: ['ignore', 'ignore', 'pipe'] });
       if (syncing) syncing.child = p;
       p.stderr.on('data', (buf) => {
         const text = buf.toString();
         tail = (tail + text).slice(-3000);
+        const patch = {};
         for (const line of text.split('\n')) {
+          const p = line.match(/^· @progress ([\d.]+)/);
+          if (p) {
+            progress = patch.progress = Number(p[1]);
+            patch.progressAt = new Date().toISOString();
+            // The step's first report: its pace is measured from here (loading the model is excluded).
+            if (!paced) { paced = true; patch.paceAt = patch.progressAt; patch.paceFrom = progress; }
+            continue;
+          }
           const stage = SYNC_STAGES.find(([re]) => re.test(line.replace(/^· /, '')));
-          if (stage) setSync(id, { stage: stage[1] }).catch(() => {});
+          if (stage && stage[1] !== stageName) {
+            // When each step starts, so the page can tell its pace (Whisper is much slower).
+            stageName = patch.stage = stage[1];
+            patch.stageAt = new Date().toISOString();
+            patch.stageFrom = progress;
+            paced = false;
+          }
         }
+        if (Object.keys(patch).length) writes = writes.then(() => setSync(id, patch)).catch(() => {});
       });
       p.on('error', (e) => { tail += `\n${e.message}`; resolve(-1); });
       p.on('exit', (c, signal) => resolve(signal ? 'killed' : c));
     });
+    await writes;
     if (code === 'killed') return; // cancelled (song deleted)
     if (code !== 0) {
       const last = tail.trim().split('\n').filter((l) => !l.startsWith('· ')).slice(-2).join(' ') || `exit ${code}`;
@@ -392,6 +415,85 @@ async function readBody(req, limit) {
     chunks.push(c);
   }
   return Buffer.concat(chunks);
+}
+
+// ---------- Song details: album, year, genre, cover ----------
+// From the file's own tags first; what they lack is looked up online (server/metadata.mjs).
+// One song at a time, a little apart, to be gentle with the free services.
+
+const DETAILS_VERSION = 1;
+const DETAIL_KEYS = ['album', 'year', 'genre', 'track'];
+const detailsQueue = [];
+let detailsBusy = false;
+
+function queueDetails(id, force = false) {
+  const queued = detailsQueue.find((j) => j.id === id);
+  if (queued) queued.force ||= force;
+  else detailsQueue.push({ id, force });
+  pumpDetails();
+}
+
+async function pumpDetails() {
+  if (detailsBusy) return;
+  const job = detailsQueue.shift();
+  if (!job) return;
+  detailsBusy = true;
+  let online = false;
+  try { online = await fillDetails(job.id, job.force); }
+  catch (e) { if (e.code !== 'ENOENT') console.error(`[details ${job.id}]`, e.message); }
+  finally {
+    detailsBusy = false;
+    setTimeout(pumpDetails, online ? 1200 : 0);
+  }
+}
+
+const IMAGE_EXT = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp', 'image/gif': 'gif' };
+
+async function saveCover(id, img) {
+  const name = `cover.${IMAGE_EXT[img.mime] || 'jpg'}`;
+  for (const ext of Object.values(IMAGE_EXT)) await fsp.rm(path.join(songDir(id), `cover.${ext}`), { force: true });
+  await fsp.writeFile(path.join(songDir(id), name), img.data);
+  return name;
+}
+
+/** Fill in a song's details. `force`: its title or artist changed, so look online again. → went online? */
+async function fillDetails(id, force) {
+  const meta = await readMeta(id);
+  const set = {};
+  const fromNet = new Set(force ? [] : meta.detailsOnline || []);
+  if (force) for (const k of meta.detailsOnline || []) if (k !== 'cover') set[k] = undefined;
+  const have = (k) => (k in set ? set[k] : meta[k]);
+
+  const tags = readTags(path.join(songDir(id), meta.original));
+  for (const k of DETAIL_KEYS) if (!have(k) && tags[k]) set[k] = tags[k];
+  if (!meta.artist && tags.artist) set.artist = tags.artist;
+  let cover = meta.cover && !(force && meta.coverSource !== 'tags') ? meta.cover : null;
+  if (!cover && tags.cover) { cover = await saveCover(id, tags.cover); set.cover = cover; set.coverSource = 'tags'; }
+
+  let online = false;
+  if (!cover || !have('album') || !have('year')) {
+    online = true;
+    const hit = await lookupSong({ title: meta.title, artist: have('artist') ?? meta.artist, album: have('album'), duration: meta.duration });
+    if (hit) {
+      for (const k of DETAIL_KEYS) if (!have(k) && hit[k]) { set[k] = hit[k]; fromNet.add(k); }
+      if (!cover && hit.coverUrl) {
+        const img = await fetchImage(hit.coverUrl);
+        if (img) { set.cover = await saveCover(id, img); set.coverSource = hit.source; }
+      }
+    } else if (force && meta.coverSource && meta.coverSource !== 'tags') {
+      set.cover = undefined; // the old online cover was for the old title
+    }
+  }
+  // Re-read before writing: the song may have changed meanwhile (score, sync…).
+  const fresh = await readMeta(id);
+  for (const [k, v] of Object.entries(set)) { if (v === undefined) delete fresh[k]; else fresh[k] = v; }
+  fresh.detailsOnline = [...fromNet].filter((k) => fresh[k] !== undefined);
+  fresh.detailsVersion = DETAILS_VERSION;
+  fresh.detailsAt = new Date().toISOString();
+  await writeMeta(fresh);
+  const found = DETAIL_KEYS.filter((k) => fresh[k]).length + (fresh.cover ? 1 : 0);
+  console.log(`[details] ${fresh.title}: ${found}/5 known${online ? ' (looked online)' : ''}`);
+  return online;
 }
 
 // ---------- Duplicates ----------
@@ -564,6 +666,7 @@ async function handleApi(req, res, url) {
     }
     if (req.method === 'PATCH') {
       const body = await readJson(req);
+      const named = `${meta.title}\n${meta.artist}`;
       if (typeof body.title === 'string') meta.title = body.title.trim().slice(0, 200) || meta.title;
       if (typeof body.artist === 'string') meta.artist = body.artist.trim().slice(0, 200);
       if (typeof body.offset === 'number' && Number.isFinite(body.offset)) meta.offset = Math.max(-30, Math.min(30, body.offset));
@@ -575,6 +678,7 @@ async function handleApi(req, res, url) {
         if (!meta.bestScore || entry.score > meta.bestScore.score) meta.bestScore = entry;
       }
       await writeMeta(meta);
+      if (`${meta.title}\n${meta.artist}` !== named) queueDetails(id, true); // renamed: look its details up again
       if (typeof body.lyrics === 'string') {
         const before = await readLyrics(id);
         const next = body.lyrics.slice(0, 500_000);
@@ -652,6 +756,18 @@ async function handleApi(req, res, url) {
     return send(res, 405, { error: 'Method not allowed' });
   }
 
+  // /api/songs/:id/cover
+  if (parts[2] === 'cover' && req.method === 'GET') {
+    if (!meta.cover) return send(res, 404, { error: 'No cover' });
+    return serveFile(req, res, path.join(songDir(id), meta.cover), 'private, max-age=86400');
+  }
+
+  // /api/songs/:id/details  (look the album, year and cover up again)
+  if (parts[2] === 'details' && req.method === 'POST') {
+    queueDetails(id, true);
+    return send(res, 202, { ok: true });
+  }
+
   // /api/songs/:id/audio/:which
   if (parts[2] === 'audio' && req.method === 'GET') {
     const which = parts[3];
@@ -699,9 +815,11 @@ async function createSong(req, res, url) {
     return send(res, 400, { error: 'Empty upload' });
   }
 
+  // The file's own tags name it best; the file name is the fallback.
+  const tags = readTags(target);
   const guess = guessTitle(filename);
-  const title = url.searchParams.get('title') || guess.title;
-  const artist = url.searchParams.get('artist') ?? guess.artist;
+  const title = url.searchParams.get('title') || tags.title || guess.title;
+  const artist = url.searchParams.get('artist') ?? (tags.artist || guess.artist);
   const dup = await findDuplicate(target, title, artist, id);
   if (dup) {
     await fsp.rm(dir, { recursive: true, force: true });
@@ -717,6 +835,8 @@ async function createSong(req, res, url) {
     stems: { state: 'none' },
   };
   await writeMeta(meta);
+
+  queueDetails(id);
 
   // Separate automatically when Demucs is present.
   if (await findDemucs()) {
@@ -758,5 +878,7 @@ server.listen(PORT, HOST, async () => {
     .then((g) => g.length && console.log(`[dedupe] merged ${g.length} duplicate song${g.length > 1 ? 's' : ''}`))
     .catch((e) => console.error('[dedupe]', e))
     .then(() => resumeQueue())
+    .then(() => listSongs())
+    .then((songs) => songs.filter((s) => s.detailsVersion !== DETAILS_VERSION).forEach((s) => queueDetails(s.id)))
     .catch((e) => console.error(e));
 });

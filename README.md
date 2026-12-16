@@ -164,3 +164,9 @@ Environment knobs: `KARAOKE_DEMUCS` (path to the binary), `KARAOKE_DEMUCS_MODEL`
 ## Duplicates
 
 Adding a song that is already in the library (the same audio file, or the same title and artist) is refused with a note saying where it is. When the server or the Linux app starts, duplicates that got in some other way are merged: the copy with lyrics, stems and scores is kept (with the best score of all copies), and the others are moved to `<library>/.trash`, from where they can be restored by moving the folder back.
+
+## Song details and covers
+
+Each song's album, year, genre, track number and cover come from the file's own tags first. Whatever they lack is looked up online, using only the title and artist: Apple's iTunes Search API, then MusicBrainz with the Cover Art Archive. This happens in the background for new songs, and again when a song's title or artist is changed. Covers are saved as `cover.jpg` next to the song. The library shows covers, album and year, and can be searched by title, artist, album, genre or year (accents don't matter). The artist buttons show one artist's songs in album order. The sing view shows the cover in its title card, in the top bar, and blurred in the background.
+
+The lyric sync shows its progress (percentage and time left) in the library, the editor and the sing view.

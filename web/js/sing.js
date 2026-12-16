@@ -1,7 +1,7 @@
 // Sing view: full-screen lyrics, transport, guide-vocal and music levels, lyric offset,
 // microphone setup and scoring.
 
-import { api, esc, fmtTime, toast, prefs } from './api.js';
+import { api, esc, fmtTime, toast, prefs, syncProgress } from './api.js';
 import { parseLrc } from './lrc.js';
 import { Stage, lineEnd } from './stage.js';
 import { Mic, SETUPS } from './mic.js';
@@ -42,6 +42,7 @@ export class SingView {
       <div class="rating-pop" aria-live="polite"></div>
       <div class="sing-top">
         <button class="btn icon back" title="Back to library (Esc)" aria-label="Back to library">←</button>
+        <img class="now-cover" alt="" hidden>
         <div class="now"><b class="now-title"></b><span class="now-artist"></span></div>
         <span class="mode-tag"></span>
         <span class="sync-tag" hidden title="Whisper is timing the lyrics to this recording. They will update by themselves.">Syncing lyrics…</span>
@@ -206,8 +207,13 @@ export class SingView {
     this.$('.now-artist').textContent = s.artist ? ` · ${s.artist}` : '';
     document.title = `${s.title} · Karaoke`;
     this.parsed = parseLrc(s.lyrics);
-    this.stage.setLyrics(this.parsed, { title: s.title, artist: s.artist });
+    this.stage.setLyrics(this.parsed, this.songCard());
     this.paintOffset();
+    // The album cover: small in the top bar, and blurred behind everything.
+    this.$('.now-cover').hidden = !s.coverUrl;
+    if (s.coverUrl) this.$('.now-cover').src = s.coverUrl;
+    this.$('.sing-bg').style.setProperty('--cover', s.coverUrl ? `url("${s.coverUrl}")` : 'none');
+    this.root.classList.toggle('has-cover', !!s.coverUrl);
     this.offsetDirty = false;
     this.watchSync();
 
@@ -600,6 +606,11 @@ export class SingView {
     this.wake();
   }
 
+  songCard() {
+    const s = this.song;
+    return { title: s.title, artist: s.artist, album: s.album, year: s.year, cover: s.coverUrl };
+  }
+
   /** While the lyrics are being synced in the background, show it and swap them in when done. */
   watchSync() {
     clearTimeout(this.syncTimer);
@@ -607,7 +618,10 @@ export class SingView {
     const busy = s.state === 'queued' || s.state === 'running';
     const tag = this.$('.sync-tag');
     tag.hidden = !busy;
-    tag.textContent = s.state === 'running' && s.stage ? `Syncing lyrics: ${s.stage}…` : 'Syncing lyrics…';
+    const prog = syncProgress(s);
+    tag.textContent = prog ? `Syncing lyrics ${prog.pct}%` : 'Syncing lyrics…';
+    tag.title = `Whisper is timing the lyrics to this recording${prog?.left ? ` (${prog.left})` : ''}. They will update by themselves.`;
+    tag.style.setProperty('--p', `${prog?.pct ?? 0}%`);
     if (!busy) return;
     const id = this.song.id;
     this.syncTimer = setTimeout(async () => {
@@ -619,13 +633,13 @@ export class SingView {
         this.song.offset = fresh.offset || 0;
         this.offsetDirty = false;
         this.parsed = parseLrc(fresh.lyrics);
-        this.stage.setLyrics(this.parsed, { title: this.song.title, artist: this.song.artist });
+        this.stage.setLyrics(this.parsed, this.songCard());
         this.paintOffset();
         if (this.melody && !this.engine.playing) this.resetScore();
         toast('Lyrics synced to this recording');
       }
       this.watchSync();
-    }, 4000);
+    }, 3000);
   }
 
   nudgeOffset(d) {

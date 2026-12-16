@@ -1,6 +1,6 @@
 // Lyrics editor: paste or find lyrics, then tap along with the song to time each line.
 
-import { api, esc, fmtTime, toast } from './api.js';
+import { api, esc, fmtTime, toast, syncProgress } from './api.js';
 import { parseLrc, toLrc, formatStamp } from './lrc.js';
 
 const TAP_LEAD = 0.15; // people tap a little after a line starts; pull stamps back by this much
@@ -54,7 +54,7 @@ export class Editor {
             <label class="slider compact"><span>Vocal</span><input class="ed-vocal" type="range" min="0" max="1" step="0.01" value="1"></label>
             <button class="btn primary ed-tap">Tap line</button>
           </div>
-          <p class="ed-autonote" hidden></p>
+          <div class="ed-autonote" hidden><span></span><progress max="100" hidden></progress></div>
           <ol class="ed-lines"></ol>
         </section>
       </div>
@@ -301,18 +301,22 @@ export class Editor {
     const busy = s.state === 'queued' || s.state === 'running';
     const btn = this.$('.ed-autosync');
     btn.disabled = busy;
-    btn.textContent = busy ? 'Syncing…' : 'Sync to recording';
+    btn.textContent = s.state === 'running' ? `Syncing ${syncProgress(s).pct}%` : busy ? 'Syncing…' : 'Sync to recording';
+    const prog = syncProgress(s);
     const msg = s.state === 'queued' ? 'Waiting to sync these lyrics to the recording…'
-      : s.state === 'running' ? `Syncing to the recording: ${s.stage || 'starting'}… This takes a few minutes, and you can leave this page.`
+      : s.state === 'running' ? `Syncing to the recording: ${s.stage || 'starting'}… ${prog.pct}%${prog.left ? `, ${prog.left}` : ''}. You can leave this page meanwhile.`
       : s.state === 'error' ? s.error
       : s.state === 'weak' || s.state === 'skipped' ? s.note : '';
     const note = this.$('.ed-autonote');
-    note.textContent = msg || '';
+    note.querySelector('span').textContent = msg || '';
     note.hidden = !msg;
+    const bar = note.querySelector('progress');
+    bar.hidden = !prog;
+    if (prog) bar.value = prog.pct;
     note.classList.toggle('err', s.state === 'error');
     note.classList.toggle('busy', busy);
     clearTimeout(this.syncTimer);
-    if (busy) this.syncTimer = setTimeout(() => this.pollSync(), 3000);
+    if (busy) this.syncTimer = setTimeout(() => this.pollSync(), 2000);
   }
 
   async pollSync() {

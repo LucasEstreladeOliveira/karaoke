@@ -36,15 +36,32 @@ export class Stage {
     this.synced = false;
   }
 
-  setLyrics(parsed, { title = '', artist = '' } = {}) {
+  setLyrics(parsed, { title = '', artist = '', album = '', year = '', cover = null } = {}) {
     this.synced = parsed.synced;
     this.lines = parsed.lines;
     this.title = title;
     this.artist = artist;
+    this.album = album;
+    this.year = year;
+    this.cover = cover;
+    this.brkKey = null;
     this.idx = -2;
     this.root.classList.toggle('plain', !parsed.synced);
     this.root.classList.toggle('empty', !this.lines.some((l) => l.text));
     if (!parsed.synced) this._renderPlain();
+  }
+
+  /** The song's title card: cover, title, artist, album and year. */
+  _titleCard() {
+    const album = [this.album, this.year].filter(Boolean).map(esc).join(' · ');
+    return `${this.cover ? `<img class="brk-cover" src="${esc(this.cover)}" alt="">` : ''}<b>${esc(this.title)}</b><span>${esc(this.artist)}</span>${album ? `<small>${album}</small>` : ''}`;
+  }
+
+  /** Set the break area only when it changes (an image must not reload every frame). */
+  _setBreak(key, html) {
+    if (key === this.brkKey) return;
+    this.brkKey = key;
+    this.el.brk.innerHTML = html;
   }
 
   _renderPlain() {
@@ -54,10 +71,10 @@ export class Stage {
     wipe.textContent = '';
     if (!this.lines.some((l) => l.text)) {
       this.el.sheetInner.textContent = '';
-      brk.innerHTML = `<b>${esc(this.title)}</b><span>${esc(this.artist)}</span><em>No lyrics yet. Add them with the Lyrics button.</em>`;
+      this._setBreak('empty', `${this._titleCard()}<em>No lyrics yet. Add them with the Lyrics button.</em>`);
       return;
     }
-    brk.textContent = '';
+    this._setBreak('', '');
     this.el.sheetInner.innerHTML = this.lines.map((l) => l.text ? `<p>${esc(l.text)}</p>` : '<p class="gap"></p>').join('');
   }
 
@@ -82,9 +99,9 @@ export class Stage {
       for (let k = 0; k < 3; k++) dots[k].classList.toggle('gone', until < COUNTDOWN - k);
     }
     this.root.classList.toggle('in-break', !!inBreak && until > COUNTDOWN);
-    this.el.brk.innerHTML = !cur && inBreak && until > COUNTDOWN
-      ? `<b>${esc(this.title)}</b><span>${esc(this.artist)}</span>`
-      : (inBreak && until > COUNTDOWN ? '<span class="note">♪</span>' : '');
+    if (!cur && inBreak && until > COUNTDOWN) this._setBreak('title', this._titleCard());
+    else if (inBreak && until > COUNTDOWN) this._setBreak('note', '<span class="note">♪</span>');
+    else this._setBreak('', '');
 
     // Wipe progress through the current line.
     let p = 0;

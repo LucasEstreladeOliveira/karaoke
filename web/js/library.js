@@ -1,6 +1,9 @@
 // Song library: list, add (button or drag & drop), separate, delete.
 
-import { api, esc, fmtTime, toast } from './api.js';
+import { api, esc, fmtTime, toast, syncProgress } from './api.js';
+
+/** Lower case without accents, for searching: "Lilás" → "lilas". */
+const fold = (s) => String(s ?? '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
 
 export class Library {
   constructor(root, { status }) {
@@ -8,19 +11,21 @@ export class Library {
     this.status = status;
     this.songs = [];
     this.filter = '';
+    this.artist = null; // folded artist name to show only, or null for all
     this.uploads = new Map(); // name -> progress
     this.pollTimer = null;
 
     root.innerHTML = `
       <header class="lib-head">
         <div class="brand"><span class="logo">♪</span><h1>Karaoke</h1></div>
-        <input class="search" type="search" placeholder="Search songs" aria-label="Search songs">
+        <input class="search" type="search" placeholder="Search songs, artists, albums" aria-label="Search songs, artists or albums">
         <div class="engine-pill" title=""></div>
         <label class="btn primary add">
           <input type="file" accept="audio/*,.mp3,.flac,.wav,.m4a,.ogg,.opus" multiple hidden>
           Add songs
         </label>
       </header>
+      <div class="artist-bar" role="toolbar" aria-label="Filter by artist"></div>
       <div class="uploads"></div>
       <ul class="songs" aria-label="Songs"></ul>
       <div class="empty-lib">
@@ -33,7 +38,14 @@ export class Library {
     this.uploadsEl = root.querySelector('.uploads');
     this.pill = root.querySelector('.engine-pill');
 
-    root.querySelector('.search').addEventListener('input', (e) => { this.filter = e.target.value.toLowerCase(); this.render(); });
+    root.querySelector('.search').addEventListener('input', (e) => { this.filter = e.target.value; this.render(); });
+    this.artistBar = root.querySelector('.artist-bar');
+    this.artistBar.addEventListener('click', (e) => {
+      const b = e.target.closest('[data-artist]');
+      if (!b) return;
+      this.artist = b.dataset.artist || null;
+      this.render();
+    });
     root.querySelector('.add input').addEventListener('change', (e) => { this.addFiles([...e.target.files]); e.target.value = ''; });
 
     let depth = 0;
@@ -79,8 +91,19 @@ export class Library {
   }
 
   render() {
-    const f = this.filter;
-    const songs = this.songs.filter((s) => !f || `${s.title} ${s.artist}`.toLowerCase().includes(f));
+    const words = fold(this.filter).split(/\s+/).filter(Boolean);
+    if (this.artist && !this.songs.some((s) => fold(s.artist) === this.artist)) this.artist = null;
+    const songs = this.songs.filter((s) => {
+      if (this.artist && fold(s.artist) !== this.artist) return false;
+      const hay = fold(`${s.title} ${s.artist} ${s.album || ''} ${s.genre || ''} ${s.year || ''}`);
+      return words.every((w) => hay.includes(w));
+    });
+    // One artist: in album order, like a discography.
+    if (this.artist) {
+      songs.sort((a, b) => String(a.year || 9999).localeCompare(String(b.year || 9999)) || fold(a.album).localeCompare(fold(b.album))
+        || (Number(a.track) || 999) - (Number(b.track) || 999) || fold(a.title).localeCompare(fold(b.title)));
+    }
+    this.renderArtists();
     this.root.classList.toggle('is-empty', this.songs.length === 0 && this.uploads.size === 0);
     const demucs = this.status()?.demucs;
     this.list.innerHTML = songs.map((s) => {
@@ -91,7 +114,8 @@ export class Library {
         : st === 'error' ? `<span class="tag err" title="${esc(s.stems.error)}">Separation failed</span>`
         : '<span class="tag dim">Basic vocal cut</span>';
       const sy = s.sync?.state;
-      const lyr = sy === 'running' ? `<span class="tag busy" title="Whisper is timing the lyrics to this recording">Syncing lyrics${s.sync.stage ? `: ${esc(s.sync.stage)}` : ''}…</span>`
+      const prog = syncProgress(s.sync);
+      const lyr = sy === 'running' ? `<span class="tag busy sync-prog" style="--p:${prog.pct}%" title="Whisper is timing the lyrics to this recording${s.sync.stage ? `: ${esc(s.sync.stage)}` : ''}${prog.left ? ` (${prog.left})` : ''}">Syncing lyrics ${prog.pct}%${prog.left ? ` · ${prog.left.replace(' left', '')}` : ''}</span>`
         : sy === 'queued' ? '<span class="tag busy" title="Waiting for another song to finish syncing">Lyrics sync queued</span>'
         : sy === 'error' ? `<span class="tag err" title="${esc(s.sync.error)}">Lyrics sync failed</span>`
         : s.lyricsState === 'synced' ? `<span class="tag ok"${sy === 'done' ? ' title="Timed word by word to this recording"' : ''}>Synced lyrics</span>`
@@ -102,10 +126,11 @@ export class Library {
       return `
         <li class="song" data-id="${s.id}">
           <button class="song-main" data-act="sing" aria-label="Sing ${esc(s.title)}">
-            <span class="play-ico" aria-hidden="true">▶</span>
+            <span class="cover${s.coverUrl ? '' : ' none'}" aria-hidden="true">${s.coverUrl ? `<img src="${esc(s.coverUrl)}" alt="" loading="lazy">` : '♪'}<i>▶</i></span>
             <span class="song-text">
               <span class="song-title">${esc(s.title)}</span>
               <span class="song-artist">${esc(s.artist || 'Unknown artist')}${s.duration ? ` · ${fmtTime(s.duration)}` : ''}</span>
+              ${s.album || s.year ? `<span class="song-album">${esc([s.album, s.year].filter(Boolean).join(' · '))}${s.genre ? ` · ${esc(s.genre)}` : ''}</span>` : ''}
             </span>
           </button>
           <span class="song-tags">${best}${stems}${lyr}</span>
@@ -119,6 +144,23 @@ export class Library {
 
     this.uploadsEl.innerHTML = [...this.uploads].map(([name, p]) =>
       `<div class="upload"><span>${esc(name)}</span><progress max="1" value="${p}"></progress></div>`).join('');
+  }
+
+  /** Artist chips, most songs first; hidden with a single artist. */
+  renderArtists() {
+    const by = new Map();
+    for (const s of this.songs) {
+      const key = fold(s.artist);
+      if (!key) continue;
+      const a = by.get(key) || { name: s.artist, n: 0 };
+      a.n++;
+      by.set(key, a);
+    }
+    this.artistBar.hidden = by.size < 2;
+    if (by.size < 2) return;
+    const list = [...by.entries()].sort((x, y) => y[1].n - x[1].n || x[0].localeCompare(y[0]));
+    const chip = (key, name, n) => `<button class="chip${(this.artist || '') === key ? ' on' : ''}" data-artist="${esc(key)}" aria-pressed="${(this.artist || '') === key}">${esc(name)} <small>${n}</small></button>`;
+    this.artistBar.innerHTML = chip('', 'All artists', this.songs.length) + list.map(([k, a]) => chip(k, a.name, a.n)).join('');
   }
 
   async onClick(e) {
