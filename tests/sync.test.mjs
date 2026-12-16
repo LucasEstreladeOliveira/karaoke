@@ -100,3 +100,15 @@ test('whisper output is read and the lyrics become a hint', () => {
   assert.equal(words[1].start, 2);
   assert.equal(promptFrom(LYRICS), 'Capim do vale, vara de goiabeira / Na beira do rio, paro para me benzer / Que fim levou o amor?');
 });
+
+test('precise DTW word times are preferred over segment timestamps', () => {
+  const words = parseTranscript({ transcription: [
+    { offsets: { from: 20000, to: 21950 }, text: ' Capim', tokens: [{ text: '[_BEG_]', t_dtw: -1 }, { text: ' Cap', t_dtw: 2990 }, { text: 'im', t_dtw: 3008 }] },
+    { offsets: { from: 21950, to: 22730 }, text: ' do', tokens: [{ text: ' do', t_dtw: 3018 }] },
+    { offsets: { from: 22730, to: 25080 }, text: ' vale,' },
+  ] });
+  assert.equal(words[0].start, 29.9);
+  assert.ok(words[0].dtw && words[1].dtw && !words[2].dtw);
+  assert.equal(words[1].start, 30.18);
+  assert.equal(words[2].start, 22.73); // no DTW: segment time
+});

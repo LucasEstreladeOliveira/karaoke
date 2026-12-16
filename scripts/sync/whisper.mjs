@@ -57,12 +57,15 @@ export function promptFrom(lines, max = 600) {
  */
 export function transcribe(wav16k, { bin, model, lang = 'auto', prompt = '', threads = Math.max(2, os.cpus().length - 1), log = () => {} }) {
   const outBase = wav16k.replace(/\.wav$/, '');
-  const args = ['-m', model, '-f', wav16k, '-l', lang, '-t', String(threads), '-ml', '1', '-sow', '-oj', '-of', outBase, '-np'];
+  const args = ['-m', model, '-f', wav16k, '-l', lang, '-t', String(threads), '-ml', '1', '-sow', '-ojf', '-of', outBase, '-np'];
   if (prompt) args.push('--prompt', prompt);
-  // Token-level timing alignment, when the model is one whisper.cpp has presets for.
-  const preset = { 'large-v3-turbo': 'large.v3.turbo', 'large-v3': 'large.v3', medium: 'medium', small: 'small', base: 'base' };
+  // Word times from Whisper's own timestamp tokens drift badly on music (seconds). DTW aligns every
+  // token to the audio through the model's attention and is far more precise. It needs a preset
+  // for the model, and flash attention off (whisper.cpp silently skips DTW otherwise).
+  const preset = { 'large-v3-turbo': 'large.v3.turbo', 'large-v3': 'large.v3', 'large-v2': 'large.v2', medium: 'medium', small: 'small', base: 'base', tiny: 'tiny' };
   const name = Object.keys(preset).find((k) => path.basename(model).includes(k));
-  const attempts = name ? [[...args, '-dtw', preset[name]], args] : [args];
+  if (!name) log('No DTW preset for this model: word times will be rough (use a large-v3-turbo, medium or small model)');
+  const attempts = name ? [[...args, '-nfa', '-dtw', preset[name]], args] : [args];
   let res;
   for (const a of attempts) {
     log(`Running ${path.basename(bin)} with ${path.basename(model)}…`);
@@ -74,15 +77,20 @@ export function transcribe(wav16k, { bin, model, lang = 'auto', prompt = '', thr
   return parseTranscript(json);
 }
 
-/** whisper.cpp JSON (one word per segment with -ml 1 -sow) → timed words. */
+/**
+ * whisper.cpp JSON (one word per segment with -ml 1 -sow) → timed words. Uses the DTW time of the
+ * word's first token when present (-ojf with -dtw), else the segment's own timestamps.
+ */
 export function parseTranscript(json) {
   const words = [];
   for (const seg of json.transcription || []) {
     const text = (seg.text || '').trim();
     // Skip non-speech markers like [Música], (music), ♪.
     if (!text || /^[[(♪*].*[\])♪*]?$/.test(text) || /^[♪♫]+$/.test(text)) continue;
-    const start = (seg.offsets?.from ?? 0) / 1000, end = (seg.offsets?.to ?? 0) / 1000;
-    for (const piece of text.split(/\s+/)) words.push({ text: piece, start, end });
+    const dtw = (seg.tokens || []).filter((t) => !/^\[_/.test(t.text || '') && t.t_dtw != null && t.t_dtw >= 0).map((t) => t.t_dtw / 100);
+    let start = (seg.offsets?.from ?? 0) / 1000, end = (seg.offsets?.to ?? 0) / 1000;
+    if (dtw.length) { start = dtw[0]; end = Math.max(start + 0.05, dtw[dtw.length - 1] + 0.1); }
+    for (const piece of text.split(/\s+/)) words.push({ text: piece, start, end, dtw: dtw.length > 0 });
   }
   return words;
 }

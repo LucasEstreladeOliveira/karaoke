@@ -85,7 +85,9 @@ node scripts/sync-lyrics.mjs --audio song.mp3 --lyrics song.lrc --out synced.lrc
 4. **Waveform.** Each line start is snapped onto the moment the voice comes in.
 5. Lines Whisper missed keep their old timing, moved along with their neighbours, or are spread between them.
 
-Without Whisper (`--no-whisper`, or when it isn't installed), lyrics that already have timestamps are fitted to the vocal onsets: the overall shift and tempo first, then small per-line corrections. The previous lyrics are always kept as `lyrics.backup-<date>.lrc` in the song's folder.
+Whisper's word times come from DTW (aligning each word to the audio through the model's attention), which is precise to about a tenth of a second; its plain timestamps can drift by seconds on music. A 4-minute song takes a few minutes on an M1.
+
+Without Whisper (`--no-whisper`, or when it isn't installed), lyrics that already have timestamps are fitted to the vocal onsets: the overall shift and tempo first, then small per-line corrections. This only fixes small errors and can be fooled by a lead instrument, so check the result. The previous lyrics are always kept as `lyrics.backup-<date>.lrc` in the song's folder.
 
 ## Example: "Break of Dawn" (Michael Jackson)
 

@@ -32,6 +32,7 @@ Options:
   --no-words       time lines only, not every word
   --no-prompt      do not give Whisper the lyrics as a hint
   --listen WHAT    what Whisper hears: vocals or mix (default: vocals if split with Demucs, else mix)
+  --snap           also snap Whisper's line starts onto vocal onsets in the waveform
   --keep-temp      keep the temporary audio files
   -h, --help       this help
 
@@ -54,6 +55,7 @@ function parseArgs(argv) {
     else if (a === '--no-words') o.words = false;
     else if (a === '--no-prompt') o.prompt = false;
     else if (a === '--keep-temp') o.keepTemp = true;
+    else if (a === '--snap') o.snap = true;
     else if (a === '--lang') o.lang = next();
     else if (a === '--model') o.model = next();
     else if (a === '--listen') o.listen = next();
@@ -151,8 +153,10 @@ async function main() {
       const wav = path.join(tmp, 'listen.wav');
       writeWav(wav, resample(listen === 'vocals' ? audio.vocals : audio.mix, audio.rate, 16000), 16000);
       const heard = transcribe(wav, { ...w, lang: o.lang, prompt: o.prompt ? promptFrom(lines) : '', log });
-      log(`Whisper heard ${heard.length} words`);
-      result = syncLines(lines, heard);
+      const precise = heard.filter((h) => h.dtw).length;
+      log(`Whisper heard ${heard.length} words${precise ? ` (${precise} with precise DTW timing)` : ''}`);
+      result = { precise: precise > heard.length / 2 };
+      result = { ...syncLines(lines, heard), precise: result.precise };
       const s = result.stats;
       log(`Matched ${s.wordsMatched} of ${s.words} lyric words; ${s.whisper} of ${s.lines} lines placed by what was sung`);
       if (s.whisper < s.lines * 0.3) log('Few lines were recognised: check the result, or try --lang, --listen vocals or a larger model');
@@ -162,11 +166,16 @@ async function main() {
       if (!lines.some((l) => l.time != null)) fail('These lyrics have no timestamps, so syncing them needs Whisper (scripts/install-whisper.sh)');
       const fit = fitToOnsets(lines, vs);
       log(`Waveform fit: shifted ${fit.shift >= 0 ? '+' : ''}${fit.shift.toFixed(2)} s, tempo ×${fit.scale.toFixed(3)}`);
+      log('Note: the waveform alone only corrects small errors (a few seconds) and a lead instrument can fool it. Check the result, or install Whisper.');
       result = { lines: fit.lines.map((l) => ({ ...l, source: l.text ? 'fit' : 'blank' })) };
       method = 'waveform';
     }
-    const moved = snapToOnsets(result.lines, vs);
-    log(`Snapped ${moved} line starts onto the vocal onsets`);
+    // DTW word times are already precise, and the waveform can be fooled by a lead instrument, so
+    // only snap when the times are rough (no DTW) or when asked to.
+    if (method === 'waveform' || !result.precise || o.snap) {
+      const moved = snapToOnsets(result.lines, vs);
+      log(`Snapped ${moved} line starts onto the vocal onsets`);
+    }
 
     report(result.lines);
     const text = toLrcText(result.lines, { words: o.words && method === 'whisper', title: song?.meta.title, artist: song?.meta.artist });
