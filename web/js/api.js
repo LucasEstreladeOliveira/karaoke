@@ -21,7 +21,7 @@ export const api = {
   sync: (id) => fetch(`/api/songs/${id}/sync`, { method: 'POST' }).then(json),
   hear: (id, wav) => fetch(`/api/songs/${id}/hear`, { method: 'POST', headers: { 'Content-Type': 'audio/wav' }, body: wav }).then(json),
   warmWords: () => fetch('/api/words/warm', { method: 'POST' }).then(json),
-  separate: (id) => fetch(`/api/songs/${id}/separate`, { method: 'POST' }).then(json),
+  separate: (id, first = false) => fetch(`/api/songs/${id}/separate${first ? '?first=1' : ''}`, { method: 'POST' }).then(json),
   searchLyrics: (params) => fetch(`/api/lyrics/search?${new URLSearchParams(params)}`).then(json),
 
   /** Upload one audio file with progress (fetch has no upload progress, so XHR). */

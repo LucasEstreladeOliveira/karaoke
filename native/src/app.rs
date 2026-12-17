@@ -117,7 +117,7 @@ impl KaraokeApp {
         }
         let settings = Settings::load();
         let engine = Engine::new(settings.output_device.as_deref(), settings.low_latency);
-        engine.set_vocal(settings.vocal);
+        engine.set_vocal(settings.vocal_level);
         engine.set_music(settings.music);
         engine.set_mic_volume(settings.mic_volume);
         engine.set_mic_reverb(settings.mic_reverb);
@@ -167,7 +167,7 @@ impl KaraokeApp {
     }
 
     pub fn save_settings(&mut self) {
-        self.settings.vocal = self.engine.vocal();
+        self.settings.vocal_level = self.engine.vocal();
         self.settings.music = self.engine.music();
         self.settings.save();
     }
@@ -260,7 +260,7 @@ impl KaraokeApp {
             }
             View::Edit(e) => {
                 self.engine.stop();
-                self.engine.set_vocal(self.settings.vocal);
+                self.engine.set_vocal(self.settings.vocal_level);
                 if e.dirty {
                     self.save_edit(&e);
                 }

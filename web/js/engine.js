@@ -19,7 +19,7 @@ export class Engine extends EventTarget {
     this.startAt = 0;   // ctx time when position 0 would have played
     this.pausedAt = 0;  // position in seconds while paused
     this.duration = 0;
-    this._vocal = 0.1;
+    this._vocal = 0.03; // guide vocal level: the gain itself (0.03 = 3%)
     this._music = 1;
     this._build();
   }
@@ -170,8 +170,7 @@ export class Engine extends EventTarget {
   _applyGains() {
     const t = this.ctx.currentTime;
     const ramp = (param, v) => param.setTargetAtTime(v, t, 0.03);
-    // Perceptual curve so the low end of the slider is usable.
-    const vocal = this._vocal * this._vocal;
+    const vocal = this._vocal;
     if (this.mode === 'stems') {
       ramp(this.musicGain.gain, this._music);
       ramp(this.vocalGain.gain, vocal);

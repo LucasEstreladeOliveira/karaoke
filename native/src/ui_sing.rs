@@ -130,10 +130,10 @@ impl KaraokeApp {
         } else if pressed(Key::ArrowRight) {
             self.engine.seek(self.engine.position() + 5.0);
         } else if pressed(Key::ArrowUp) {
-            self.engine.set_vocal(((self.engine.vocal() + 0.05) * 100.0).round() / 100.0);
+            self.engine.set_vocal(vocal_step(self.engine.vocal(), 1.0));
             self.save_settings();
         } else if pressed(Key::ArrowDown) {
-            self.engine.set_vocal(((self.engine.vocal() - 0.05) * 100.0).round() / 100.0);
+            self.engine.set_vocal(vocal_step(self.engine.vocal(), -1.0));
             self.save_settings();
         } else if pressed(Key::OpenBracket) {
             nudge(s, 0.1);
@@ -255,7 +255,13 @@ impl KaraokeApp {
                             ui.label(RichText::new("Guide vocal").color(t.muted)).on_hover_text("↑ / ↓");
                             let mut v = self.engine.vocal();
                             if ui
-                                .add(egui::Slider::new(&mut v, 0.0..=1.0).custom_formatter(|x, _| format!("{:.0}%", x * 100.0)))
+                                .add(
+                                    // Logarithmic so the quiet end (1-10%) gets most of the travel.
+                                    egui::Slider::new(&mut v, 0.0..=1.0)
+                                        .logarithmic(true)
+                                        .smallest_positive(0.01)
+                                        .custom_formatter(|x, _| format!("{:.0}%", x * 100.0)),
+                                )
                                 .changed()
                             {
                                 self.engine.set_vocal(v);
@@ -459,4 +465,11 @@ impl KaraokeApp {
 fn nudge(s: &mut SingState, d: f64) {
     s.song.offset = ((s.song.offset + d) * 10.0).round() / 10.0;
     s.offset_changed = Some(Instant::now());
+}
+
+/// Arrow keys on the guide vocal: 1% steps up to 10%, 5% steps above.
+fn vocal_step(v: f32, dir: f32) -> f32 {
+    let fine = if dir > 0.0 { v < 0.095 } else { v <= 0.105 };
+    let step = if fine { 0.01 } else { 0.05 };
+    ((v + dir * step) * 100.0).round() / 100.0
 }

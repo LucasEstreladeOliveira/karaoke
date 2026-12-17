@@ -5,7 +5,9 @@ use serde::{Deserialize, Serialize};
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct Settings {
-    pub vocal: f32,
+    /// Guide vocal level, the gain itself (0.03 = 3%). Older files stored a slider position as
+    /// "vocal"; that key is ignored so they start at the new default.
+    pub vocal_level: f32,
     pub music: f32,
     pub output_device: Option<String>,
     pub low_latency: bool,
@@ -28,7 +30,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            vocal: 0.1,
+            vocal_level: 0.03,
             music: 1.0,
             output_device: None,
             low_latency: false,

@@ -134,9 +134,12 @@ export class SingView {
     seek.addEventListener('input', () => { this.seeking = true; $('.t-cur').textContent = fmtTime(Number(seek.value)); });
     seek.addEventListener('change', () => { engine.seek(Number(seek.value)); this.seeking = false; });
 
+    // The slider is on a square-root scale so the quiet end (1-10%) gets most of its travel;
+    // the number shown is the real level.
     const vocal = $('.vocal');
-    vocal.value = engine.vocal = prefs.get('vocal', 0.1);
-    vocal.addEventListener('input', () => this.setVocal(Number(vocal.value)));
+    engine.vocal = prefs.get('vocalLevel', 0.03);
+    vocal.value = Math.sqrt(engine.vocal);
+    vocal.addEventListener('input', () => this.setVocal(Number(vocal.value) ** 2));
     const music = $('.music');
     music.value = engine.music = prefs.get('music', 1);
     music.addEventListener('input', () => { engine.music = Number(music.value); prefs.set('music', engine.music); this.paintLevels(); });
@@ -176,7 +179,10 @@ export class SingView {
       if (act === 'close') this.hideScoreCard();
     });
 
-    engine.addEventListener('statechange', () => this.paintPlay());
+    engine.addEventListener('statechange', () => {
+      this.paintPlay();
+      if (this.stemsReady && !engine.playing && !this.swapping) this.useStems();
+    });
     engine.addEventListener('ended', () => { this.root.classList.add('ended'); this.finishScore(); this.wake(); });
 
     this.onKey = (e) => this.key(e);
@@ -232,15 +238,7 @@ export class SingView {
     if (!s.duration || Math.abs(s.duration - this.engine.duration) > 1) {
       api.update(s.id, { duration: Math.round(this.engine.duration) }).catch(() => {});
     }
-    const tag = this.$('.mode-tag');
-    const q = this.engine.quality;
-    tag.textContent = { demucs: 'Studio stems', split: 'Vocals reduced', filter: 'Basic vocal cut' }[q];
-    tag.className = `mode-tag ${q === 'demucs' ? 'stems' : 'fallback'}`;
-    tag.title = {
-      demucs: 'Vocals and instruments were separated with Demucs.',
-      split: 'The vocals were separated in the browser. Some echo of the voice can remain: separate the song with Demucs for studio-clean results.',
-      filter: 'The centre of the stereo mix is filtered out in the browser. Separate the song with Demucs for a much cleaner result.',
-    }[q];
+    this.paintQuality();
     this.$('.seek').max = this.engine.duration;
     this.$('.t-dur').textContent = fmtTime(this.engine.duration);
     this.$('.loading').classList.remove('on');
@@ -255,7 +253,75 @@ export class SingView {
       if (this.song?.id !== id) return;
       this.wordsAvailable = !!st.words;
       this.paintMicPanel();
+      // Not split by Demucs yet: ask for it now, ahead of the background queue.
+      if (st.demucs && this.engine.quality !== 'demucs') {
+        api.separate(id, true).then(() => this.watchStems()).catch(() => {});
+      }
     }).catch(() => {});
+  }
+
+  paintQuality() {
+    const tag = this.$('.mode-tag');
+    const q = this.engine.quality;
+    const st = this.song?.stems || {};
+    const busy = q !== 'demucs' && (st.state === 'queued' || st.state === 'running');
+    tag.textContent = this.stemsReady ? 'Studio stems ready: click to switch'
+      : busy ? (st.state === 'running' ? `Removing the voice ${st.progress || 0}%` : 'Removing the voice: waiting')
+      : { demucs: 'Studio stems', split: 'Vocals reduced', filter: 'Basic vocal cut' }[q];
+    tag.className = `mode-tag ${q === 'demucs' ? 'stems' : 'fallback'}${this.stemsReady ? ' ready' : ''}`;
+    tag.title = this.stemsReady ? 'Demucs finished separating this song. It switches by itself when you pause.'
+      : busy ? 'Demucs is separating the voice from the instruments. Until it finishes, the voice is only reduced in the browser and some of it can still be heard. The clean instrumental loads by itself.'
+      : {
+        demucs: 'Vocals and instruments were separated with Demucs.',
+        split: 'The vocals were separated in the browser. Some echo of the voice can remain: separate the song with Demucs for studio-clean results.',
+        filter: 'The centre of the stereo mix is filtered out in the browser. Separate the song with Demucs for a much cleaner result.',
+      }[q];
+    tag.onclick = this.stemsReady ? () => this.useStems() : null;
+  }
+
+  /** Poll Demucs progress for the open song; load the clean stems once they exist. */
+  watchStems() {
+    clearTimeout(this.stemsTimer);
+    const id = this.song?.id;
+    if (!id || this.engine.quality === 'demucs') return;
+    this.stemsTimer = setTimeout(async () => {
+      const fresh = await api.song(id).catch(() => null);
+      if (!fresh || this.song?.id !== id) return;
+      this.song.stems = fresh.stems;
+      if (fresh.stems?.state === 'done' && fresh.audio?.instrumental) {
+        this.song.audio = fresh.audio;
+        if (!this.engine.playing) return this.useStems();
+        this.stemsReady = true; // switch at the next pause, or when the tag is clicked
+        this.paintQuality();
+        return;
+      }
+      this.paintQuality();
+      if (['queued', 'running'].includes(fresh.stems?.state)) this.watchStems();
+    }, 4000);
+  }
+
+  /** Swap the browser-reduced audio for the Demucs stems, keeping the position. */
+  async useStems() {
+    if (this.swapping || !this.song?.audio?.instrumental) return;
+    this.swapping = true;
+    const id = this.song.id;
+    const at = this.engine.currentTime;
+    const wasPlaying = this.engine.playing;
+    try {
+      await this.engine.load(this.song);
+      if (this.song?.id !== id) return;
+      this.stemsReady = false;
+      this.engine.seek(at);
+      if (wasPlaying) await this.engine.play();
+      this.paintQuality();
+      // The melody can now come from the clean vocals; not in the middle of a scored run.
+      if (!wasPlaying && at < 1) this.prepareMelody(id);
+      toast('Clean instrumental loaded');
+    } catch (e) {
+      toast(`Could not load the separated tracks: ${e.message}`, 'error');
+    } finally {
+      this.swapping = false;
+    }
   }
 
   hide() {
@@ -264,6 +330,8 @@ export class SingView {
     this.wordJobs.clear();
     this.wordsWarm = false;
     clearTimeout(this.syncTimer);
+    clearTimeout(this.stemsTimer);
+    this.stemsReady = false;
     this.engine._splitWorker?.terminate();
     this.engine.stop();
     this.mic.disable(false);
@@ -585,11 +653,18 @@ export class SingView {
     tick();
   }
 
-  setVocal(v) {
-    this.engine.vocal = v;
-    this.$('.vocal').value = v;
-    prefs.set('vocal', v);
+  setVocal(level) {
+    this.engine.vocal = Math.round(Math.max(0, Math.min(1, level)) * 1000) / 1000;
+    this.$('.vocal').value = Math.sqrt(this.engine.vocal);
+    prefs.set('vocalLevel', this.engine.vocal);
     this.paintLevels();
+  }
+
+  /** Arrow keys: 1% steps up to 10%, 5% steps above. */
+  stepVocal(dir) {
+    const v = this.engine.vocal;
+    const step = (dir > 0 ? v < 0.095 : v <= 0.105) ? 0.01 : 0.05;
+    this.setVocal(Math.round((v + dir * step) * 100) / 100);
   }
 
   paintLevels() {
@@ -752,8 +827,8 @@ export class SingView {
     if (k === ' ' || k === 'k') { e.preventDefault(); this.engine.toggle(); }
     else if (k === 'ArrowLeft') { e.preventDefault(); this.engine.seek(this.engine.currentTime - 5); }
     else if (k === 'ArrowRight') { e.preventDefault(); this.engine.seek(this.engine.currentTime + 5); }
-    else if (k === 'ArrowUp') { e.preventDefault(); this.setVocal(Math.min(1, +(this.engine.vocal + 0.05).toFixed(2))); }
-    else if (k === 'ArrowDown') { e.preventDefault(); this.setVocal(Math.max(0, +(this.engine.vocal - 0.05).toFixed(2))); }
+    else if (k === 'ArrowUp') { e.preventDefault(); this.stepVocal(1); }
+    else if (k === 'ArrowDown') { e.preventDefault(); this.stepVocal(-1); }
     else if (k === '[') this.nudgeOffset(0.1);
     else if (k === ']') this.nudgeOffset(-0.1);
     else if (k === 'f' || k === 'F') toggleFullscreen();

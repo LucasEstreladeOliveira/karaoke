@@ -13,10 +13,10 @@ A separate macOS edition is planned. The Rust app already runs on macOS as it is
 
 ## How the vocals get removed
 
-1. **Studio stems (best).** [Demucs](https://github.com/facebookresearch/demucs) splits each song into an instrumental track and a vocal track once, right after you add it. While singing you hear the instrumental at full level and the original singer as a quiet guide, 10% by default. Use the **Guide vocal** slider (or ↑ / ↓) to change it.
+1. **Studio stems (best).** [Demucs](https://github.com/facebookresearch/demucs) splits each song into an instrumental track and a vocal track once, right after you add it. While singing you hear the instrumental at full level and the original singer as a quiet guide, 3% by default. The percentage on the **Guide vocal** slider is the real level of the voice; ↑ / ↓ change it in 1% steps up to 10%, then 5%. Set it to 0% for no voice at all.
 2. **Basic vocal cut (fallback).** For songs that have not been split yet, the app removes the centre of the stereo mix, where lead vocals usually sit. It keeps the bass, the cymbals and anything panned left or right. It is instant but not as clean as stems.
 
-Install Demucs with `scripts/install-demucs.sh` (Arch/Omarchy or macOS). Both apps detect it automatically and split new songs as you add them.
+Install Demucs with `scripts/install-demucs.sh` (Arch/Omarchy or macOS). Both apps detect it automatically and split new songs as you add them. The web server also splits, in the background and at low priority, every song that has lyrics, plus any song as soon as it gets lyrics or you open it to sing (that one goes first, and the sing view switches to the clean instrumental by itself, at the next pause if it's playing). About 4–5 minutes a song on an M1 CPU; Demucs on the M1's GPU (`mps`) was twice as slow, so the default is the CPU.
 
 ## Hooking up the home theater
 
@@ -98,7 +98,7 @@ Without Whisper (`--no-whisper`, or when it isn't installed), lyrics that alread
 Songs and lyrics are not bundled. Use your own copy of the track.
 
 1. Name the file `Michael Jackson - Break of Dawn.mp3` and drop it on the library, or use **Add songs**. Title and artist fill themselves in from the filename.
-2. If Demucs is installed, the song shows *Separating NN%* and then *Studio stems* (about 1–3 minutes on a CPU). Until then it plays with the basic vocal cut.
+2. If Demucs is installed, the song shows *Separating NN%* and then *Studio stems* (about 1–5 minutes on a CPU). Until then the voice is only reduced in the browser and some of it can still be heard.
 3. Click **Lyrics**. Because the song has no lyrics yet, *Find lyrics online* opens already searching for "Michael Jackson Break of Dawn". Pick a result marked **timed** whose length matches your file. The album version is about 5:30, and results are sorted with the closest match first. Click **Use**, then **Save**.
 4. Click **Sing**. Press **F** for full screen on the TV. If the lyrics run a little ahead of or behind the singer, nudge them with **[** / **]**. The offset is saved per song.
 

@@ -137,9 +137,23 @@ function guessTitle(filename) {
 const queue = [];
 let working = false;
 
-function enqueue(id) {
-  if (!queue.includes(id)) queue.push(id);
+function enqueue(id, first = false) {
+  const at = queue.indexOf(id);
+  if (at >= 0 && first) queue.splice(at, 1);
+  if (first) queue.unshift(id);
+  else if (at < 0) queue.push(id);
   pump();
+}
+
+/** Queue Demucs for a song that has no stems yet (songs with lyrics are the ones that get sung). */
+async function wantStems(id, first = false) {
+  if (!(await findDemucs())) return false;
+  const meta = await readMeta(id);
+  const st = meta.stems?.state || 'none';
+  if (st === 'done' || st === 'running') return false;
+  if (st !== 'queued') await setStems(id, { state: 'queued', progress: 0, error: null });
+  enqueue(id, first);
+  return true;
 }
 
 async function pump() {
@@ -183,6 +197,8 @@ async function separate(id) {
 
   const code = await new Promise((resolve) => {
     const p = spawn(bin, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    // Background work: let playback, the mic and Whisper have the CPU first.
+    try { os.setPriority(p.pid, 10); } catch { /* not allowed: run at normal priority */ }
     const onData = async (buf) => {
       const text = buf.toString();
       tail = (tail + text).slice(-4000);
@@ -223,6 +239,13 @@ async function resumeQueue() {
     if (s.sync?.state === 'running' || s.sync?.state === 'queued') {
       await setSync(s.id, { state: 'queued', stage: null });
       syncQueue.push(s.id);
+    }
+  }
+  // Songs with lyrics but no stems: separate them in the background, so they play with clean
+  // instrumentals. Other songs are separated when they get lyrics or are opened to sing.
+  if (await findDemucs()) {
+    for (const s of await listSongs()) {
+      if ((s.stems?.state || 'none') === 'none' && (await readLyrics(s.id)).trim()) await wantStems(s.id);
     }
   }
   pump();
@@ -685,6 +708,7 @@ async function handleApi(req, res, url) {
         await fsp.writeFile(path.join(songDir(id), 'lyrics.lrc'), next);
         // New lyrics (first ones, or different ones): sync them to the recording in the background.
         if (body.autoSync !== false && wantsAutoSync(before, next) && whisperReady()) await queueSync(id);
+        if (!before.trim() && next.trim()) await wantStems(id); // first lyrics: it will be sung
       }
       const lyrics = await readLyrics(id);
       return send(res, 200, { ...publicSong(await readMeta(id), lyrics), lyrics });
@@ -705,9 +729,8 @@ async function handleApi(req, res, url) {
   // /api/songs/:id/separate
   if (parts[2] === 'separate' && req.method === 'POST') {
     if (!(await findDemucs(true))) return send(res, 409, { error: 'Demucs is not installed. Run scripts/install-demucs.sh, then try again.' });
-    if (meta.stems?.state === 'running' || meta.stems?.state === 'queued') return send(res, 200, { ok: true });
-    await setStems(id, { state: 'queued', progress: 0, error: null });
-    enqueue(id);
+    // ?first=1: the song is open to sing, so it goes ahead of the background queue.
+    await wantStems(id, url.searchParams.get('first') === '1');
     return send(res, 202, { ok: true });
   }
 

@@ -25,7 +25,7 @@ need ffmpeg
 
 # Demucs 4.0.1 breaks with torchaudio 2.9+ (saving moved to torchcodec), so pin below it.
 args=(tool install --force --python 3.11 demucs
-      --with "torch>=2.1,<2.9" --with "torchaudio>=2.1,<2.9")
+      --with "torch>=2.1,<2.9" --with "torchaudio>=2.1,<2.9" --with numpy)
 
 if [[ "$(uname)" == "Linux" ]] && ! command -v nvidia-smi >/dev/null; then
   # No NVIDIA GPU: the CPU build of PyTorch is ~200 MB instead of ~2.5 GB.

@@ -189,7 +189,7 @@ impl Engine {
             playing: AtomicBool::new(false),
             ended: AtomicBool::new(false),
             seek_to: AtomicU64::new(u64::MAX),
-            vocal: AtomicU32::new(0.1f32.to_bits()),
+            vocal: AtomicU32::new(0.03f32.to_bits()),
             music: AtomicU32::new(1.0f32.to_bits()),
             latency_us: AtomicU64::new(0),
             mic: Mutex::new(VecDeque::with_capacity(48_000)),
@@ -575,7 +575,7 @@ where
                 }
                 let mut pos = shared.pos.load(Relaxed);
                 let playing = shared.playing.load(Relaxed) && tracks.is_some();
-                let vocal_target = { let v = f(&shared.vocal); v * v };
+                let vocal_target = f(&shared.vocal);
                 let music_target = f(&shared.music);
 
                 // Pull the mic samples for this buffer.

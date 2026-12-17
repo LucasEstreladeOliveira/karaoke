@@ -123,6 +123,7 @@ input[type="range"] { accent-color: var(--accent); }
 .mode-tag { font-size: 12px; padding: 3px 10px; border-radius: 999px; cursor: help; }
 .mode-tag.stems { color: var(--ok); background: color-mix(in srgb, var(--ok) 14%, transparent); }
 .mode-tag.fallback { color: var(--warn); background: color-mix(in srgb, var(--warn) 14%, transparent); }
+.mode-tag.ready { cursor: pointer; color: var(--ok); background: color-mix(in srgb, var(--ok) 22%, transparent); }
 
 .sing-bottom { bottom: 0; padding: 30px 24px 20px; background: linear-gradient(transparent, #000c 40%); }
 .seekrow { display: flex; align-items: center; gap: 12px; font-variant-numeric: tabular-nums; font-size: 13px; color: var(--muted); margin-bottom: 10px; }
