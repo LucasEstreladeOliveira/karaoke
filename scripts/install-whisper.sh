@@ -35,7 +35,9 @@ else
   rm -rf "$src" && git clone --depth 1 https://github.com/ggml-org/whisper.cpp "$src"
   flags=()
   if pacman -Qq vulkan-headers shaderc >/dev/null 2>&1; then flags+=(-DGGML_VULKAN=1); fi
-  cmake -S "$src" -B "$src/build" -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$HOME/.local" "${flags[@]}"
+  # The rpath lets whisper-cli find libwhisper/libggml in ~/.local/lib, which isn't on the loader path.
+  cmake -S "$src" -B "$src/build" -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$HOME/.local" \
+    -DCMAKE_INSTALL_RPATH="$HOME/.local/lib" "${flags[@]}"
   cmake --build "$src/build" -j"$(nproc)"
   cmake --install "$src/build"
   echo "Installed to ~/.local/bin (make sure it is on your PATH)"
