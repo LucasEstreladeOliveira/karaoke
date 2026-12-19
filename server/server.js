@@ -16,7 +16,8 @@ import { readTags } from './tags.mjs';
 import { lookupSong, fetchImage } from './metadata.mjs';
 import { duplicateGroups, sameName, wantsAutoSync, lyricWords } from './library-tools.mjs';
 import { findYtDlp, searchVideos, downloadAudio, identifySong, rankVideos, pickLyrics, pickOriginal, GOOD_ENOUGH } from './karaoke.mjs';
-import { alignFiles, warpLrc } from './align.mjs';
+import { alignFiles, warpLrc, warpMelody, decodeMono } from './align.mjs';
+import { extractMelody, MELODY_ALGO } from '../web/js/pitch.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const WEB = path.join(ROOT, 'web');
@@ -87,9 +88,25 @@ async function readMeta(id) {
 
 async function writeMeta(meta) {
   const file = path.join(songDir(meta.id), 'meta.json');
-  const tmp = file + '.tmp';
+  const tmp = `${file}.${process.pid}-${crypto.randomBytes(4).toString('hex')}.tmp`; // writers never share it
   await fsp.writeFile(tmp, JSON.stringify(meta, null, 2));
   await fsp.rename(tmp, file);
+}
+
+// Background jobs update the same song at the same time (progress, stage, state): each update
+// reads, changes and writes meta.json in turn, so none is lost.
+const metaLocks = new Map();
+function updateMeta(id, change) {
+  const run = (metaLocks.get(id) || Promise.resolve()).then(async () => {
+    const meta = await readMeta(id);
+    change(meta);
+    await writeMeta(meta);
+    return meta;
+  });
+  const tail = run.catch(() => {});
+  metaLocks.set(id, tail);
+  tail.then(() => { if (metaLocks.get(id) === tail) metaLocks.delete(id); });
+  return run;
 }
 
 async function readLyrics(id) {
@@ -151,7 +168,7 @@ function enqueue(id, first = false) {
 async function wantStems(id, first = false) {
   if (!(await findDemucs())) return false;
   const meta = await readMeta(id);
-  if (meta.kind === 'karaoke') return false; // already without the lead vocal
+  if (meta.kind === 'karaoke') return wantMelody(id, first); // nothing to separate: but a melody to find
   const st = meta.stems?.state || 'none';
   if (st === 'done' || st === 'running') return false;
   if (st !== 'queued') await setStems(id, { state: 'queued', progress: 0, error: null });
@@ -169,14 +186,12 @@ async function pump() {
   finally { working = false; pump(); }
 }
 
-async function setStems(id, patch) {
-  const meta = await readMeta(id);
-  meta.stems = { ...(meta.stems || {}), ...patch };
-  await writeMeta(meta);
-  return meta;
+function setStems(id, patch) {
+  return updateMeta(id, (meta) => { meta.stems = { ...(meta.stems || {}), ...patch }; });
 }
 
 async function separate(id) {
+  if ((await readMeta(id)).kind === 'karaoke') return karaokeMelody(id);
   const bin = await findDemucs(true);
   if (!bin) {
     await setStems(id, { state: 'error', error: 'Demucs is not installed. Run scripts/install-demucs.sh.' });
@@ -188,16 +203,29 @@ async function separate(id) {
   const outRoot = path.join(dir, '.stems-tmp');
   await fsp.rm(outRoot, { recursive: true, force: true });
   await setStems(id, { state: 'running', progress: 0, error: null, model: MODEL });
+  const started = Date.now();
+  const { code, tail, stemBase } = await runDemucs(bin, input, outRoot, (pct) => setStems(id, { progress: pct }), `separate ${id}`);
+  if (code !== 0) {
+    const lastLines = tail.trim().split('\n').slice(-4).join('\n');
+    await setStems(id, { state: 'error', error: `Demucs failed (exit ${code}):\n${lastLines}` });
+    return;
+  }
+  await fsp.rename(path.join(stemBase, 'no_vocals.mp3'), path.join(dir, 'instrumental.mp3'));
+  await fsp.rename(path.join(stemBase, 'vocals.mp3'), path.join(dir, 'vocals.mp3'));
+  await fsp.rm(outRoot, { recursive: true, force: true });
+  await fsp.rm(path.join(dir, 'melody.json'), { force: true }); // re-extract from the clean vocals
+  await setStems(id, { state: 'done', progress: 100, seconds: Math.round((Date.now() - started) / 1000) });
+  console.log(`[separate ${id}] done in ${Math.round((Date.now() - started) / 1000)}s`);
+}
 
+/** Split `input` into vocals and the rest with Demucs, at low priority. onProgress(0..99). */
+async function runDemucs(bin, input, outRoot, onProgress, label) {
   const args = ['--two-stems=vocals', '-n', MODEL, '--mp3', '--mp3-bitrate', '256', '-o', outRoot];
   if (DEVICE) args.push('-d', DEVICE);
   args.push(input);
-
-  console.log(`[separate ${id}] ${bin} ${args.join(' ')}`);
-  const started = Date.now();
+  console.log(`[${label}] ${bin} ${args.join(' ')}`);
   let lastWrite = 0;
   let tail = '';
-
   const code = await new Promise((resolve) => {
     const p = spawn(bin, args, { stdio: ['ignore', 'pipe', 'pipe'] });
     // Background work: let playback, the mic and Whisper have the CPU first.
@@ -209,7 +237,7 @@ async function separate(id) {
       if (matches.length && Date.now() - lastWrite > 1000) {
         lastWrite = Date.now();
         const pct = Math.min(99, Number(matches[matches.length - 1][1]));
-        setStems(id, { progress: pct }).catch(() => {});
+        Promise.resolve(onProgress(pct)).catch(() => {});
       }
     };
     p.stdout.on('data', onData);
@@ -217,20 +245,8 @@ async function separate(id) {
     p.on('error', (e) => { tail += `\n${e.message}`; resolve(-1); });
     p.on('exit', resolve);
   });
-
-  if (code !== 0) {
-    const lastLines = tail.trim().split('\n').slice(-4).join('\n');
-    await setStems(id, { state: 'error', error: `Demucs failed (exit ${code}):\n${lastLines}` });
-    return;
-  }
-
-  const stemBase = path.join(outRoot, MODEL, path.basename(meta.original, path.extname(meta.original)));
-  await fsp.rename(path.join(stemBase, 'no_vocals.mp3'), path.join(dir, 'instrumental.mp3'));
-  await fsp.rename(path.join(stemBase, 'vocals.mp3'), path.join(dir, 'vocals.mp3'));
-  await fsp.rm(outRoot, { recursive: true, force: true });
-  await fsp.rm(path.join(dir, 'melody.json'), { force: true }); // re-extract from the clean vocals
-  await setStems(id, { state: 'done', progress: 100, seconds: Math.round((Date.now() - started) / 1000) });
-  console.log(`[separate ${id}] done in ${Math.round((Date.now() - started) / 1000)}s`);
+  const stemBase = path.join(outRoot, MODEL, path.basename(input, path.extname(input)));
+  return { code, tail, stemBase };
 }
 
 async function resumeQueue() {
@@ -244,6 +260,10 @@ async function resumeQueue() {
       syncQueue.push(s.id);
     }
     if (s.fetch?.state === 'running') fetchKaraoke(s.id); // interrupted download: start again
+    else if (s.kind === 'karaoke' && s.fetch?.state === 'done' && s.melodyJob?.state !== 'error') {
+      if (s.melodyJob?.state === 'running') await setMelodyJob(s.id, { state: 'queued' }); // interrupted
+      await wantMelody(s.id);
+    }
   }
   // Songs with lyrics but no stems: separate them in the background, so they play with clean
   // instrumentals. Other songs are separated when they get lyrics or are opened to sing.
@@ -274,11 +294,8 @@ function whisperReady() {
   return !whisper.error;
 }
 
-async function setSync(id, patch) {
-  const meta = await readMeta(id);
-  meta.sync = { ...(meta.sync || {}), ...patch };
-  await writeMeta(meta);
-  return meta;
+function setSync(id, patch) {
+  return updateMeta(id, (meta) => { meta.sync = { ...(meta.sync || {}), ...patch }; });
 }
 
 async function queueSync(id) {
@@ -759,7 +776,10 @@ async function handleApi(req, res, url) {
 
   // /api/songs/:id/separate
   if (parts[2] === 'separate' && req.method === 'POST') {
-    if (meta.kind === 'karaoke') return send(res, 400, { error: 'A karaoke track has no lead vocal to separate' });
+    if (meta.kind === 'karaoke') { // nothing to separate; ?first=1 hurries its melody job instead
+      await wantMelody(id, url.searchParams.get('first') === '1');
+      return send(res, 202, { ok: true });
+    }
     if (!(await findDemucs(true))) return send(res, 409, { error: 'Demucs is not installed. Run scripts/install-demucs.sh, then try again.' });
     // ?first=1: the song is open to sing, so it goes ahead of the background queue.
     await wantStems(id, url.searchParams.get('first') === '1');
@@ -885,10 +905,8 @@ async function createKaraoke(req, res) {
   return send(res, 201, publicSong(meta, ''));
 }
 
-async function setFetch(id, patch) {
-  const meta = await readMeta(id);
-  meta.fetch = { ...(meta.fetch || {}), ...patch };
-  await writeMeta(meta);
+function setFetch(id, patch) {
+  return updateMeta(id, (meta) => { meta.fetch = { ...(meta.fetch || {}), ...patch }; });
 }
 
 /**
@@ -912,9 +930,7 @@ async function fetchKaraoke(id) {
     }, ctl.signal);
     if (!fs.existsSync(path.join(dir, file))) throw new Error('the download produced no audio');
     await new Promise((r) => setTimeout(r, 50)); // let a last progress write land first
-    const fresh = await readMeta(id);
-    fresh.original = file;
-    await writeMeta(fresh);
+    await updateMeta(id, (m) => { m.original = file; });
     console.log(`[karaoke ${id}] downloaded`);
     if (!(await readLyrics(id)).trim()) {
       await setFetch(id, { stage: 'Finding the lyrics', progress: 100 });
@@ -926,6 +942,7 @@ async function fetchKaraoke(id) {
     }
     await setFetch(id, { state: 'done', stage: null, progress: 100 });
     queueDetails(id, true);
+    await wantMelody(id);
   } catch (e) {
     if (ctl.signal.aborted) return; // deleted meanwhile
     console.error(`[karaoke ${id}]`, e.message);
@@ -1008,14 +1025,102 @@ async function timeKaraokeLyrics(id, found, signal) {
     console.error(`[karaoke ${id}] timing the lyrics:`, e.message);
     await setAlign(id, { state: 'failed', reason: e.message });
   } finally {
-    await fsp.rm(tmp, { recursive: true, force: true });
+    // The melody job (below) reuses the downloaded original, and deletes it when done.
+    if (!(await findDemucs())) await fsp.rm(tmp, { recursive: true, force: true });
   }
 }
 
-async function setAlign(id, align) {
+function setAlign(id, align) {
+  return updateMeta(id, (meta) => { meta.align = { ...align, at: new Date().toISOString() }; });
+}
+
+// ---------- The melody of a karaoke track ----------
+// A karaoke track has no singer to take the melody from. The original recording does: its vocals
+// (the library's Demucs stems, or Demucs run on it now) give the melody, and the alignment that
+// timed the lyrics moves it onto the karaoke track. Then the pitch lane and pitch scoring work as
+// for any song. Runs in the Demucs queue, one job at a time.
+
+function setMelodyJob(id, patch) {
+  return updateMeta(id, (meta) => { meta.melodyJob = { ...(meta.melodyJob || {}), ...patch }; });
+}
+
+/** Queue the melody job for a karaoke song that has none. */
+async function wantMelody(id, first = false) {
   const meta = await readMeta(id);
-  meta.align = { ...align, at: new Date().toISOString() };
-  await writeMeta(meta);
+  if (meta.kind !== 'karaoke' || meta.fetch?.state !== 'done') return false;
+  if (fs.existsSync(path.join(songDir(id), 'melody.json'))) return false;
+  if (meta.melodyJob?.state === 'running') return false;
+  if (meta.melodyJob?.state !== 'queued') await setMelodyJob(id, { state: 'queued', stage: null, progress: 0, error: null });
+  enqueue(id, first);
+  return true;
+}
+
+async function karaokeMelody(id) {
+  const meta = await readMeta(id);
+  const dir = songDir(id);
+  const karaoke = path.join(dir, meta.original);
+  const tmp = path.join(dir, '.reference');
+  const stage = (s, progress = 0) => setMelodyJob(id, { state: 'running', stage: s, progress, error: null }).catch(() => {});
+  try {
+    await stage('Finding the original recording');
+    // 1. The original: the library's copy of the song, else the official audio.
+    const lib = (await listSongs()).find((s) => s.kind !== 'karaoke' && sameName(meta, s) && fs.existsSync(path.join(songDir(s.id), s.original)));
+    let refFile, refVocals = null, refMelody = null;
+    if (lib) {
+      refFile = path.join(songDir(lib.id), lib.original);
+      if (lib.stems?.state === 'done' && fs.existsSync(path.join(songDir(lib.id), 'vocals.mp3'))) refVocals = path.join(songDir(lib.id), 'vocals.mp3');
+      try {
+        const m = JSON.parse(await fsp.readFile(path.join(songDir(lib.id), 'melody.json'), 'utf8'));
+        if (m.source === 'stems' && (m.algo ?? 1) >= MELODY_ALGO && !m.warped) refMelody = m;
+      } catch { /* none yet */ }
+      console.log(`[melody ${id}] original: the library's “${lib.title}”${refMelody ? ' (melody ready)' : refVocals ? ' (vocals ready)' : ''}`);
+    } else {
+      refFile = path.join(tmp, 'original.mp3');
+      if (!fs.existsSync(refFile)) {
+        let videoId = meta.align?.from === 'youtube' ? meta.align.videoId : null;
+        if (!videoId) {
+          const videos = await searchVideos(`${meta.artist} ${meta.title} official audio`.trim(), 10);
+          videoId = pickOriginal(videos, meta, meta.source?.originalDuration)?.id;
+        }
+        if (!videoId) throw new Error('No original recording found to take the melody from');
+        await fsp.mkdir(tmp, { recursive: true });
+        await downloadAudio(videoId, tmp, 'original', (p) => stage('Finding the original recording', Math.round(p * 100)));
+      }
+      console.log(`[melody ${id}] original: downloaded official audio`);
+    }
+
+    // 2. How the original maps onto the karaoke track.
+    await stage('Matching it to the karaoke track');
+    const r = await alignFiles(refFile, karaoke);
+    if (!r.trusted) throw new Error('The original recording and the karaoke track did not match clearly');
+
+    // 3. The original's melody, from its vocals.
+    if (!refMelody) {
+      if (!refVocals) {
+        const bin = await findDemucs(true);
+        if (!bin) throw new Error('Finding the melody needs Demucs (scripts/install-demucs.sh)');
+        await stage('Separating the singer (Demucs)');
+        const outRoot = path.join(tmp, 'stems');
+        const { code, tail, stemBase } = await runDemucs(bin, refFile, outRoot, (pct) => stage('Separating the singer (Demucs)', pct), `melody ${id}`);
+        if (code !== 0) throw new Error(`Demucs failed (exit ${code}): ${tail.trim().split('\n').pop()}`);
+        refVocals = path.join(stemBase, 'vocals.mp3');
+      }
+      await stage('Reading the melody', 99);
+      refMelody = extractMelody([await decodeMono(refVocals, 16000)], 16000, 'stems');
+    }
+
+    // 4. Onto the karaoke timeline.
+    const m = warpMelody(refMelody, r.warp, r.duration);
+    await fsp.writeFile(path.join(dir, 'melody.json'), JSON.stringify(m));
+    const voiced = m.f0.filter((v) => v > 0).length;
+    await setMelodyJob(id, { state: 'done', stage: null, progress: 100, from: lib ? 'library' : 'youtube' });
+    console.log(`[melody ${id}] done: ${voiced} sung frames`);
+  } catch (e) {
+    console.error(`[melody ${id}]`, e.message);
+    await setMelodyJob(id, { state: 'error', stage: null, error: e.message }).catch(() => {});
+  } finally {
+    await fsp.rm(tmp, { recursive: true, force: true });
+  }
 }
 
 async function createSong(req, res, url) {

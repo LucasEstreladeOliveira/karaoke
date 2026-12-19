@@ -18,10 +18,10 @@ export const FRAME = HOP / RATE;
 const STEP_COST = 0.1;   // penalty for stretching one side (a step that is not diagonal)
 const SMOOTH = 100;      // frames each side for the median (±10 s)
 
-/** Decode any audio file to mono float32 at RATE with ffmpeg. */
-export function decodeMono(file) {
+/** Decode any audio file to mono float32 (at RATE unless told) with ffmpeg. */
+export function decodeMono(file, rate = RATE) {
   return new Promise((resolve, reject) => {
-    const p = spawn('ffmpeg', ['-v', 'error', '-i', file, '-ac', '1', '-ar', String(RATE), '-f', 'f32le', '-'], { stdio: ['ignore', 'pipe', 'pipe'] });
+    const p = spawn('ffmpeg', ['-v', 'error', '-i', file, '-ac', '1', '-ar', String(rate), '-f', 'f32le', '-'], { stdio: ['ignore', 'pipe', 'pipe'] });
     const chunks = [];
     let err = '';
     p.stdout.on('data', (c) => chunks.push(c));
@@ -179,6 +179,30 @@ export function warpTime(map, t) {
   return (map[k] + (map[next] - map[k]) * frac + over) * FRAME;
 }
 
+/**
+ * A melody extracted from the original ({ hop, f0: [midi or 0 per frame] }) moved onto the
+ * karaoke track's timeline: frame k of the result is what the original sang at the moment that
+ * warp() maps onto k·hop. Silent where the karaoke track has nothing of the original.
+ */
+export function warpMelody(m, warp, duration) {
+  const { hop, f0 } = m;
+  const n = f0.length;
+  const at = new Float64Array(n); // karaoke time of each original frame, never going back
+  let last = -Infinity;
+  for (let i = 0; i < n; i++) { last = Math.max(last, warp(i * hop)); at[i] = last; }
+  const frames = Math.ceil(duration / hop);
+  const out = new Array(frames).fill(0);
+  let i = 0;
+  for (let k = 0; k < frames; k++) {
+    const t = k * hop;
+    while (i < n - 1 && at[i + 1] <= t) i++;
+    if (at[i] > t + hop || (i === n - 1 && t - at[i] > hop)) continue; // outside the original
+    const j = i < n - 1 && t - at[i] > at[i + 1] - t ? i + 1 : i;
+    out[k] = f0[j];
+  }
+  return { ...m, f0: out, warped: true };
+}
+
 const STAMP = /([[<])(\d+):(\d+(?:\.\d+)?)([\]>])/g;
 
 /** Move every [mm:ss.xx] and <mm:ss.xx> stamp of an LRC through fn(seconds) → seconds. */
@@ -202,6 +226,7 @@ export async function alignFiles(originalFile, karaokeFile) {
   const shifts = Array.from(r.map, (v, k) => (v - k) * FRAME).sort((x, y) => x - y);
   const j = judge(r.map, r.cost, r.baseline);
   return {
+    duration: b.length / RATE, // of the karaoke track
     warp: (t) => warpTime(r.map, t),
     trusted: j.trusted,
     tempo: 1 + j.slope,

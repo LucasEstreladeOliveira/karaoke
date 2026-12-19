@@ -99,7 +99,7 @@ export class Library {
     }
     this.render();
     clearTimeout(this.pollTimer);
-    if (this.songs.some((s) => ['queued', 'running'].includes(s.stems?.state) || ['queued', 'running'].includes(s.sync?.state) || s.fetch?.state === 'running')) {
+    if (this.songs.some((s) => ['queued', 'running'].includes(s.stems?.state) || ['queued', 'running'].includes(s.sync?.state) || s.fetch?.state === 'running' || ['queued', 'running'].includes(s.melodyJob?.state))) {
       this.pollTimer = setTimeout(() => this.refresh(), 2000);
     }
   }
@@ -129,7 +129,9 @@ export class Library {
             ? `<span class="tag busy sync-prog" style="--p:${s.fetch.progress || 0}%">Downloading ${s.fetch.progress || 0}%</span>`
             : `<span class="tag busy">${esc(s.fetch.stage)}…</span>`)
           : fetchSt === 'error' ? `<span class="tag err" title="${esc(s.fetch.error)}">Download failed</span>`
-          : `<span class="tag ok" title="${esc(karaokeNote(s))}">Karaoke track</span>`)
+          : `<span class="tag ok" title="${esc(karaokeNote(s))}">Karaoke track</span>`
+            + (['queued', 'running'].includes(s.melodyJob?.state) ? `<span class="tag busy" title="Taking the melody from the original recording, for the pitch lane${s.melodyJob.stage ? `: ${esc(s.melodyJob.stage.toLowerCase())}` : ''}">Finding the melody${s.melodyJob.progress ? ` ${s.melodyJob.progress}%` : '…'}</span>`
+              : s.melodyJob?.state === 'error' ? `<span class="tag warn" title="${esc(s.melodyJob.error)}">No melody</span>` : ''))
         : st === 'done' ? '<span class="tag ok">Studio stems</span>'
         : st === 'running' ? `<span class="tag busy">Separating ${s.stems.progress || 0}%</span>`
         : st === 'queued' ? '<span class="tag busy">Queued</span>'

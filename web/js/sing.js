@@ -257,6 +257,10 @@ export class SingView {
       if (st.demucs && !['demucs', 'karaoke'].includes(this.engine.quality)) {
         api.separate(id, true).then(() => this.watchStems()).catch(() => {});
       }
+      // A karaoke track without its melody yet: hurry the job that finds it.
+      if (this.engine.quality === 'karaoke' && this.melody?.pitchless && !['error', 'done'].includes(this.song.melodyJob?.state)) {
+        api.separate(id, true).then(() => this.watchMelody()).catch(() => {});
+      }
     }).catch(() => {});
   }
 
@@ -340,6 +344,7 @@ export class SingView {
     this.wordsWarm = false;
     clearTimeout(this.syncTimer);
     clearTimeout(this.stemsTimer);
+    clearTimeout(this.melodyTimer);
     this.stemsReady = false;
     this.engine._splitWorker?.terminate();
     this.engine.stop();
@@ -358,8 +363,16 @@ export class SingView {
 
   /** Load the reference melody, or extract it (once) from the vocals or the mix. */
   async prepareMelody(id) {
-    // A karaoke track has no lead vocal to take the melody from: score it without pitch.
-    if (this.engine.quality === 'karaoke') return this.useMelody({ source: 'karaoke', pitchless: true });
+    // A karaoke track has no singer: its melody comes from the original recording, found by the
+    // server (melodyJob). Until it's there, score without pitch.
+    if (this.engine.quality === 'karaoke') {
+      const saved = await api.melody(id).catch(() => null);
+      if (this.song?.id !== id) return;
+      if (saved?.f0?.length) return this.useMelody(saved);
+      this.useMelody({ source: 'karaoke', pitchless: true });
+      this.watchMelody();
+      return;
+    }
     // Best melody source available now: Demucs vocals > browser-separated vocals > full mix.
     const RANK = { mix: 0, split: 1, stems: 2 };
     const source = { demucs: 'stems', split: 'split', filter: 'mix' }[this.engine.quality];
@@ -389,13 +402,42 @@ export class SingView {
   useMelody(m) {
     this.melody = m;
     this.resetScore();
-    if (m.pitchless) this.melodyNote(this.scorer
-      ? 'Karaoke track: there is no singer to compare your pitch with, so the score is your timing, singing every line and, with Whisper, the words.'
-      : 'Karaoke track: scoring needs synced lyrics.');
+    if (m.pitchless) this.paintMelodyJob();
     else if (!this.notes.length) this.melodyNote('No singing found in this song, so there is nothing to score.');
     else if (m.source === 'mix') this.melodyNote('Scores are rough for this song: the melody was guessed from the full mix. Split it with Demucs for accurate scoring.');
     else if (m.source === 'split') this.melodyNote('Scores are approximate: the melody comes from vocals separated in the browser. Demucs makes them exact.');
     else this.melodyNote('');
+  }
+
+  /** What the server is doing to find a karaoke track's melody, while there is none. */
+  paintMelodyJob() {
+    if (!this.melody?.pitchless) return;
+    const j = this.song?.melodyJob || {};
+    const busy = j.state === 'queued' || j.state === 'running';
+    this.melodyNote(!this.scorer ? 'Karaoke track: scoring needs synced lyrics.'
+      : busy ? `Finding the melody in the original recording${j.stage ? `: ${j.stage.toLowerCase()}` : ''}${j.progress ? ` ${j.progress}%` : ''}… Until then the score is your timing and singing every line, and the lane shows only your voice.`
+      : j.state === 'error' ? `No melody for this karaoke track (${j.error}), so the score is your timing and singing every line.`
+      : 'Karaoke track: the score is your timing and singing every line.');
+  }
+
+  /** Poll the melody job; use the melody as soon as it's there (between runs, not mid-song). */
+  watchMelody() {
+    clearTimeout(this.melodyTimer);
+    const id = this.song?.id;
+    if (!id || !this.melody?.pitchless) return;
+    this.melodyTimer = setTimeout(async () => {
+      const fresh = await api.song(id).catch(() => null);
+      if (!fresh || this.song?.id !== id || !this.melody?.pitchless) return;
+      this.song.melodyJob = fresh.melodyJob;
+      this.paintMelodyJob();
+      const st = fresh.melodyJob?.state;
+      if (st === 'done' && !this.engine.playing) {
+        await this.prepareMelody(id);
+        if (!this.melody?.pitchless) toast('Melody found: the pitch lane is on');
+        return;
+      }
+      if (st !== 'error') this.watchMelody();
+    }, 4000);
   }
 
   melodyNote(text) {
@@ -426,6 +468,7 @@ export class SingView {
     lines.forEach((l, i) => { if (l) { kept.push(l); this.lineIndex.push(i); } });
     if (this.melody.pitchless) {
       this.laneLines = kept;
+      this.laneCenter = 57; // no melody to centre on: your voice is folded around A3
       if (!kept.length) return;
       const hop = 0.02;
       this.scorer = new Scorer(pitchlessRef(kept, this.engine.duration, hop), hop, kept, { level: this.mic.settings.level, pitch: false });
@@ -589,7 +632,8 @@ export class SingView {
   }
 
   drawLane(t) {
-    const show = this.scoringActive && this.mic.settings.lane && this.notes.length > 0;
+    // Without a melody (a karaoke track whose melody isn't found yet) the lane shows your voice only.
+    const show = this.scoringActive && this.mic.settings.lane && (this.notes.length > 0 || this.scorer?.pitched === false);
     this.lane.hidden = !show;
     this.root.classList.toggle('with-lane', show);
     if (!show || !this.laneCtx) return;
@@ -635,16 +679,17 @@ export class SingView {
     // Singer's trail, folded to the octave of the reference
     const s = this.scorer;
     if (s) {
-      const hop = this.melody.hop;
+      const hop = s.hop;
       const a = Math.max(0, Math.floor(x0 / hop));
       const b = Math.min(s.n - 1, Math.floor((this.lastSongT ?? t) / hop));
       for (let i = a; i <= b; i++) {
         const v = s.sung[i];
         if (!(v > 0)) continue;
-        const target = s.ref[i] > 0 ? s.ref[i] : this.laneCenter;
+        const hasRef = s.pitched && s.ref[i] > 0;
+        const target = hasRef ? s.ref[i] : this.laneCenter;
         let f = v - s.keyShift;
         f -= 12 * Math.round((f - target) / 12);
-        const good = s.ref[i] > 0 && pitchCredit(v, s.ref[i], s.keyShift, s.level) >= 0.5;
+        const good = !s.pitched || (hasRef && pitchCredit(v, s.ref[i], s.keyShift, s.level) >= 0.5);
         g.fillStyle = good ? accent : 'rgba(255,120,120,0.85)';
         g.beginPath();
         g.arc(X(i * hop), Y(f), 3.2, 0, Math.PI * 2);

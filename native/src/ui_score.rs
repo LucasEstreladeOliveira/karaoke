@@ -79,11 +79,17 @@ impl KaraokeApp {
 
     /// Load melody.json, or extract the melody once in the background.
     pub fn prepare_melody(&mut self, s: &mut SingState) {
-        // A karaoke track has no lead vocal to take the melody from: score it without pitch.
+        // A karaoke track has no singer: its melody comes from the original recording, found by the
+        // web server (melody.json). Without it, score without pitch.
         if s.song.is_karaoke() {
+            let file = self.lib.dir(&s.song.id).join("melody.json");
+            if let Some(m) = std::fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str::<Melody>(&t).ok()) {
+                self.use_melody(s, m);
+                return;
+            }
             self.reset_score(s);
             s.melody_note = if s.scorer.is_some() {
-                "Karaoke track: there is no singer to compare your pitch with, so the score is your timing and singing every line.".into()
+                "Karaoke track without its melody yet (the web app finds it), so the score is your timing and singing every line.".into()
             } else {
                 "Karaoke track: scoring needs synced lyrics.".into()
             };
@@ -138,8 +144,8 @@ impl KaraokeApp {
         s.last_song_t = None;
         s.scorer = None;
         s.notes.clear();
-        let karaoke = s.song.is_karaoke();
-        if s.melody.is_none() && !karaoke {
+        let pitchless = s.song.is_karaoke() && s.melody.is_none();
+        if s.melody.is_none() && !pitchless {
             return;
         }
         let off = s.song.offset;
@@ -158,7 +164,7 @@ impl KaraokeApp {
         } else {
             Vec::new()
         };
-        if karaoke {
+        if pitchless {
             if !lines.is_empty() {
                 s.scorer = Some(Scorer::pitchless(lines, self.engine.duration(), level(&self.settings.level)));
             }

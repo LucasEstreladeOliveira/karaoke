@@ -84,7 +84,7 @@ test('pitchless scoring: singing through the lines scores, any pitch', () => {
   assert.equal(quiet.result().score, 0);
 });
 
-import { warpLrc, judge, align, FRAME, warpTime } from '../server/align.mjs';
+import { warpLrc, judge, align, FRAME, warpTime, warpMelody } from '../server/align.mjs';
 import { pickOriginal } from '../server/karaoke.mjs';
 
 test('warpLrc moves line and word stamps, and leaves the rest', () => {
@@ -121,4 +121,16 @@ test('the original recording: official audio of the right length, never karaoke 
   ];
   assert.equal(pickOriginal(vids, want, 355).channel, 'Queen - Topic');
   assert.equal(pickOriginal(vids.slice(0, 1), want, 355), null);
+});
+
+test('warpMelody moves notes onto the karaoke timeline', () => {
+  // Original: a note from 1 s to 2 s. Karaoke: starts 0.5 s later and runs at half speed.
+  const hop = 0.02;
+  const f0 = Array.from({ length: 200 }, (_, i) => (i * hop >= 1 && i * hop < 2 ? 60 : 0));
+  const m = warpMelody({ version: 1, hop, f0 }, (t) => 0.5 + t * 2, 6);
+  const on = m.f0.map((v, k) => (v > 0 ? k * hop : null)).filter((t) => t != null);
+  assert.ok(Math.abs(on[0] - 2.5) < 0.05, `starts at ${on[0]}`);
+  assert.ok(Math.abs(on[on.length - 1] - 4.5) < 0.05, `ends at ${on[on.length - 1]}`);
+  assert.equal(m.f0.length, 300);
+  assert.equal(m.warped, true);
 });
