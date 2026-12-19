@@ -44,9 +44,28 @@ pub struct Song {
     pub stems: Stems,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration: Option<f64>,
+    /// "karaoke": a karaoke version (no lead vocal), added from YouTube by the web app.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
     /// Fields written by other versions of the app are kept as they are.
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+impl Song {
+    pub fn is_karaoke(&self) -> bool {
+        self.kind.as_deref() == Some("karaoke")
+    }
+
+    /// Download state of a karaoke song ("running", "done", "error"); None for other songs.
+    pub fn fetch_state(&self) -> Option<&str> {
+        self.extra.get("fetch").and_then(|f| f.get("state")).and_then(|v| v.as_str())
+    }
+
+    /// Can it be played now? (A karaoke song is playable once its download finished.)
+    pub fn playable(&self) -> bool {
+        !self.is_karaoke() || self.fetch_state() == Some("done")
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -229,6 +248,7 @@ impl Library {
             created_at: now_iso(),
             stems: Stems { state: "none".into(), ..Default::default() },
             duration: None,
+            kind: None,
             extra: Default::default(),
         };
         self.write(&song)?;
@@ -239,7 +259,7 @@ impl Library {
     /// exact audio file) would duplicate.
     pub fn find_duplicate(&self, title: &str, artist: &str, file: Option<&Path>) -> Option<Song> {
         let size = file.and_then(|f| std::fs::metadata(f).ok()).map(|m| m.len());
-        self.list().into_iter().map(|e| e.song).find(|s| {
+        self.list().into_iter().map(|e| e.song).filter(|s| !s.is_karaoke()).find(|s| {
             same_name(title, artist, &s.title, &s.artist)
                 || matches!((file, size), (Some(f), Some(n)) if file_size(&self.original_path(s)) == Some(n) && same_file(f, &self.original_path(s)))
         })
@@ -263,8 +283,10 @@ impl Library {
         for i in 0..n {
             for j in i + 1..n {
                 let (a, b) = (&songs[i].song, &songs[j].song);
-                let dup = same_name(&a.title, &a.artist, &b.title, &b.artist)
-                    || (sizes[i].is_some() && sizes[i] == sizes[j] && same_file(&self.original_path(a), &self.original_path(b)));
+                // A karaoke version and the original recording are different songs.
+                let dup = a.is_karaoke() == b.is_karaoke()
+                    && (same_name(&a.title, &a.artist, &b.title, &b.artist)
+                        || (sizes[i].is_some() && sizes[i] == sizes[j] && same_file(&self.original_path(a), &self.original_path(b))));
                 if dup {
                     let (ri, rj) = (root(&mut parent, i), root(&mut parent, j));
                     parent[rj] = ri;

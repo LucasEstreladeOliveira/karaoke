@@ -72,6 +72,8 @@ export function duplicateGroups(songs, sameAudio) {
   for (let i = 0; i < songs.length; i++) {
     for (let j = i + 1; j < songs.length; j++) {
       const a = songs[i], b = songs[j];
+      // A karaoke version and the original recording of a song are different songs.
+      if ((a.kind || 'song') !== (b.kind || 'song')) continue;
       if (sameName(a, b) || (a.size && a.size === b.size && sameAudio(a, b))) parent[find(j)] = find(i);
     }
   }

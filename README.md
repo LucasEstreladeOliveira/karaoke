@@ -11,6 +11,24 @@ There are two apps that share one song library:
 
 A separate macOS edition is planned. The Rust app already runs on macOS as it is, so that work is mostly packaging: an `.app` bundle and a menu bar.
 
+## Adding a song: karaoke versions from YouTube (web app)
+
+Click **Add a song**, type the song's name (and the artist if you know it), and press **Find karaoke**.
+
+1. **Which song.** Apple's iTunes catalogue says which song you mean: its real title, artist, album and length. When the name fits several songs (*Evidências*), pick the right one from the chips.
+2. **Which video.** [yt-dlp](https://github.com/yt-dlp/yt-dlp) searches YouTube for karaoke versions, and they're ranked by: the word *karaoke* (or *karaokê*, *instrumental*, *playback*…), the song's own words, a length close to the original, known karaoke channels (KaraFun, Sing King, Zoom, Videokê…) and views. Covers, live versions, tutorials and tracks *with guide vocals* drop down. The best one is marked; **Watch** opens any of them on YouTube first.
+3. **Add** downloads only the audio, as MP3 (about 30 seconds). There is nothing to separate: a karaoke track has no lead vocal, so the guide-vocal slider is hidden for it.
+4. **Lyrics.** Taken from the same song if it's already in your library (keeping your corrections), otherwise from LRCLIB, preferring synced lyrics of the original's length.
+5. **Timing.** Those lyrics are timed to the original recording, and karaoke versions are often re-recordings that start earlier or later and run a little faster or slower. So the app compares the karaoke track with the original (your library's copy, or the official audio downloaded for this and deleted afterwards), matching their harmony moment by moment, and moves every timestamp to fit (`server/align.mjs`). It only does so when the two clearly match; hover the *Karaoke track* tag to see what was done, e.g. "earlier by 3.7 s, 2.2% faster". The lyrics as they were before are kept in `lyrics.before-align.lrc`.
+
+The library shows *Downloading NN%*, then *Timing the lyrics…*, then *Karaoke track*.
+
+**Scoring a karaoke track.** There is no singer in the track to take a melody from, so it's scored without pitch: Coverage 65% (singing through each line) and Timing 35%, or with Whisper Words 50%, Coverage 30% and Timing 20%. The pitch lane stays off. Whisper can't time these lyrics either (it listens for the singer), so **Sync to recording** is hidden; use tap sync and the offset if a line is off.
+
+Install yt-dlp with `scripts/install-ytdlp.sh` (Homebrew or pacman; YouTube needs a recent yt-dlp, so update it if searches start failing). Adding your own audio files still works: **Or add an audio file**, or drop files on the library. The Linux app plays and scores karaoke tracks added in the web app (they share the library); finding them from the Linux app itself is still to do.
+
+Downloading from YouTube is for your personal use; YouTube's terms don't allow it in general, so it's on you to use it within the rules where you live.
+
 ## How the vocals get removed
 
 1. **Studio stems (best).** [Demucs](https://github.com/facebookresearch/demucs) splits each song into an instrumental track and a vocal track once, right after you add it. While singing you hear the instrumental at full level and the original singer as a quiet guide, 3% by default. The percentage on the **Guide vocal** slider is the real level of the voice; ↑ / ↓ change it in 1% steps up to 10%, then 5%. Set it to 0% for no voice at all.

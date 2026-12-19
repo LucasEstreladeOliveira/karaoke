@@ -15,6 +15,8 @@ import { detectLanguage } from '../scripts/sync/lang.mjs';
 import { readTags } from './tags.mjs';
 import { lookupSong, fetchImage } from './metadata.mjs';
 import { duplicateGroups, sameName, wantsAutoSync, lyricWords } from './library-tools.mjs';
+import { findYtDlp, searchVideos, downloadAudio, identifySong, rankVideos, pickLyrics, pickOriginal, GOOD_ENOUGH } from './karaoke.mjs';
+import { alignFiles, warpLrc } from './align.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const WEB = path.join(ROOT, 'web');
@@ -149,6 +151,7 @@ function enqueue(id, first = false) {
 async function wantStems(id, first = false) {
   if (!(await findDemucs())) return false;
   const meta = await readMeta(id);
+  if (meta.kind === 'karaoke') return false; // already without the lead vocal
   const st = meta.stems?.state || 'none';
   if (st === 'done' || st === 'running') return false;
   if (st !== 'queued') await setStems(id, { state: 'queued', progress: 0, error: null });
@@ -240,6 +243,7 @@ async function resumeQueue() {
       await setSync(s.id, { state: 'queued', stage: null });
       syncQueue.push(s.id);
     }
+    if (s.fetch?.state === 'running') fetchKaraoke(s.id); // interrupted download: start again
   }
   // Songs with lyrics but no stems: separate them in the background, so they play with clean
   // instrumentals. Other songs are separated when they get lyrics or are opened to sing.
@@ -530,7 +534,7 @@ async function sameFile(a, b) {
 async function findDuplicate(file, title, artist, exceptId) {
   const size = (await fsp.stat(file)).size;
   for (const s of await listSongs()) {
-    if (s.id === exceptId) continue;
+    if (s.id === exceptId || s.kind === 'karaoke') continue;
     if (sameName({ title, artist }, s)) return s;
     const other = path.join(songDir(s.id), s.original);
     try { if ((await fsp.stat(other)).size === size && await sameFile(file, other)) return s; } catch { /* missing file */ }
@@ -632,7 +636,7 @@ async function handleApi(req, res, url) {
 
   if (parts[0] === 'status' && req.method === 'GET') {
     const bin = await findDemucs();
-    return send(res, 200, { demucs: !!bin, whisper: whisperReady(), words: hearAvailable(), model: MODEL, library: LIBRARY, platform: process.platform, queue: queue.length + (working ? 1 : 0) });
+    return send(res, 200, { demucs: !!bin, whisper: whisperReady(), words: hearAvailable(), youtube: !!findYtDlp(), model: MODEL, library: LIBRARY, platform: process.platform, queue: queue.length + (working ? 1 : 0) });
   }
 
   if (parts[0] === 'lyrics' && parts[1] === 'search' && req.method === 'GET') {
@@ -660,6 +664,28 @@ async function handleApi(req, res, url) {
     }
   }
 
+  // /api/find?q=…: which song is meant, and karaoke videos of the likeliest one.
+  // /api/find/videos?title=…&artist=…&duration=…: karaoke videos of a given song.
+  if (parts[0] === 'find' && req.method === 'GET') {
+    if (!findYtDlp()) return send(res, 409, { error: 'yt-dlp is not installed. Run scripts/install-ytdlp.sh, then try again.' });
+    try {
+      let songs = [], want;
+      if (parts[1] === 'videos') {
+        want = { title: url.searchParams.get('title') || '', artist: url.searchParams.get('artist') || '', duration: Number(url.searchParams.get('duration')) || null };
+        if (!want.title) return send(res, 400, { error: 'Give the song title' });
+      } else {
+        const q = (url.searchParams.get('q') || '').trim().slice(0, 200);
+        if (!q) return send(res, 400, { error: 'Type a song name' });
+        songs = await identifySong(q);
+        want = songs[0] || { title: q, artist: '', duration: null };
+      }
+      const videos = rankVideos(await searchVideos(`${want.artist} ${want.title} karaoke`.trim()), want).slice(0, 8);
+      return send(res, 200, { songs, song: want, videos, best: videos[0]?.score >= GOOD_ENOUGH ? videos[0].id : null });
+    } catch (e) {
+      return send(res, 502, { error: `YouTube search failed: ${e.message}` });
+    }
+  }
+
   // /api/words/warm: start Whisper's server now, so the first sung line isn't slow.
   if (parts[0] === 'words' && parts[1] === 'warm' && req.method === 'POST') {
     if (!hearAvailable()) return send(res, 200, { ok: false });
@@ -668,6 +694,9 @@ async function handleApi(req, res, url) {
   }
 
   if (parts[0] !== 'songs') return send(res, 404, { error: 'Unknown endpoint' });
+
+  // /api/songs/karaoke: add a song from a karaoke video (JSON { videoId, title, artist, … }).
+  if (parts[1] === 'karaoke' && parts.length === 2 && req.method === 'POST') return createKaraoke(req, res);
 
   // /api/songs
   if (parts.length === 1) {
@@ -707,13 +736,15 @@ async function handleApi(req, res, url) {
         const next = body.lyrics.slice(0, 500_000);
         await fsp.writeFile(path.join(songDir(id), 'lyrics.lrc'), next);
         // New lyrics (first ones, or different ones): sync them to the recording in the background.
-        if (body.autoSync !== false && wantsAutoSync(before, next) && whisperReady()) await queueSync(id);
+        if (body.autoSync !== false && meta.kind !== 'karaoke' && wantsAutoSync(before, next) && whisperReady()) await queueSync(id);
         if (!before.trim() && next.trim()) await wantStems(id); // first lyrics: it will be sung
       }
       const lyrics = await readLyrics(id);
       return send(res, 200, { ...publicSong(await readMeta(id), lyrics), lyrics });
     }
     if (req.method === 'DELETE') {
+      fetching.get(id)?.abort();
+      fetching.delete(id);
       const qi = queue.indexOf(id);
       if (qi >= 0) queue.splice(qi, 1);
       if (meta.stems?.state === 'running') return send(res, 409, { error: 'Wait for separation to finish first' });
@@ -728,14 +759,23 @@ async function handleApi(req, res, url) {
 
   // /api/songs/:id/separate
   if (parts[2] === 'separate' && req.method === 'POST') {
+    if (meta.kind === 'karaoke') return send(res, 400, { error: 'A karaoke track has no lead vocal to separate' });
     if (!(await findDemucs(true))) return send(res, 409, { error: 'Demucs is not installed. Run scripts/install-demucs.sh, then try again.' });
     // ?first=1: the song is open to sing, so it goes ahead of the background queue.
     await wantStems(id, url.searchParams.get('first') === '1');
     return send(res, 202, { ok: true });
   }
 
+  // /api/songs/:id/fetch: try a failed karaoke download again.
+  if (parts[2] === 'fetch' && req.method === 'POST') {
+    if (meta.kind !== 'karaoke') return send(res, 400, { error: 'Not a karaoke song' });
+    fetchKaraoke(id);
+    return send(res, 202, { ok: true });
+  }
+
   // /api/songs/:id/sync  (time the lyrics to the recording with Whisper)
   if (parts[2] === 'sync' && req.method === 'POST') {
+    if (meta.kind === 'karaoke') return send(res, 400, { error: 'Whisper times lyrics by listening to the singer, and a karaoke track has none. Use the tap sync and the offset instead.' });
     if (!whisperReady()) return send(res, 409, { error: 'Whisper is not installed. Run scripts/install-whisper.sh, then try again.' });
     if (!lyricWords(await readLyrics(id)).length) return send(res, 400, { error: 'Add the lyrics first' });
     if (syncing?.id !== id) await queueSync(id);
@@ -802,6 +842,180 @@ async function handleApi(req, res, url) {
   }
 
   return send(res, 404, { error: 'Unknown endpoint' });
+}
+
+// ---------- Karaoke versions from YouTube (server/karaoke.mjs) ----------
+
+const fetching = new Map(); // song id → AbortController of its running download
+
+async function createKaraoke(req, res) {
+  if (!findYtDlp()) return send(res, 409, { error: 'yt-dlp is not installed. Run scripts/install-ytdlp.sh, then try again.' });
+  const b = await readJson(req, 100_000);
+  const str = (v, n = 200) => (typeof v === 'string' ? v.trim().slice(0, n) : '');
+  const videoId = str(b.videoId, 20);
+  if (!/^[\w-]{11}$/.test(videoId)) return send(res, 400, { error: 'Not a YouTube video' });
+  const title = str(b.title) || 'Untitled';
+  const artist = str(b.artist);
+
+  // The same video twice is the same song.
+  for (const s of await listSongs()) {
+    if (s.source?.videoId === videoId) return send(res, 200, { ...s, duplicate: true });
+  }
+
+  const id = `${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`;
+  await fsp.mkdir(songDir(id), { recursive: true });
+  const meta = {
+    id, title, artist,
+    kind: 'karaoke',
+    original: 'original.mp3',
+    offset: 0,
+    createdAt: new Date().toISOString(),
+    stems: { state: 'none' },
+    fetch: { state: 'running', progress: 0 },
+    source: {
+      site: 'youtube', videoId, url: `https://www.youtube.com/watch?v=${videoId}`,
+      videoTitle: str(b.videoTitle, 300), channel: str(b.channel), originalDuration: Number(b.originalDuration) || null,
+    },
+  };
+  if (str(b.album)) meta.album = str(b.album);
+  if (/^\d{4}$/.test(str(b.year))) meta.year = str(b.year);
+  if (Number(b.videoDuration) > 0) meta.duration = Math.round(Number(b.videoDuration));
+  await writeMeta(meta);
+  fetchKaraoke(id);
+  return send(res, 201, publicSong(meta, ''));
+}
+
+async function setFetch(id, patch) {
+  const meta = await readMeta(id);
+  meta.fetch = { ...(meta.fetch || {}), ...patch };
+  await writeMeta(meta);
+}
+
+/**
+ * Download the karaoke audio, find lyrics, time them to this track, fetch details. Runs in the
+ * background; meta.fetch.stage says which step it is on.
+ */
+async function fetchKaraoke(id) {
+  if (fetching.has(id)) return;
+  const ctl = new AbortController();
+  fetching.set(id, ctl);
+  const dir = songDir(id);
+  let lastWrite = 0;
+  try {
+    const meta = await readMeta(id);
+    console.log(`[karaoke ${id}] downloading ${meta.source.url} (${meta.source.videoTitle})`);
+    await setFetch(id, { state: 'running', stage: 'Downloading', progress: 0, error: null });
+    const file = await downloadAudio(meta.source.videoId, dir, 'original', (p) => {
+      if (Date.now() - lastWrite < 800) return;
+      lastWrite = Date.now();
+      setFetch(id, { progress: Math.round(p * 100) }).catch(() => {});
+    }, ctl.signal);
+    if (!fs.existsSync(path.join(dir, file))) throw new Error('the download produced no audio');
+    await new Promise((r) => setTimeout(r, 50)); // let a last progress write land first
+    const fresh = await readMeta(id);
+    fresh.original = file;
+    await writeMeta(fresh);
+    console.log(`[karaoke ${id}] downloaded`);
+    if (!(await readLyrics(id)).trim()) {
+      await setFetch(id, { stage: 'Finding the lyrics', progress: 100 });
+      const found = await findKaraokeLyrics(id);
+      if (found?.synced && !ctl.signal.aborted) {
+        await setFetch(id, { stage: 'Timing the lyrics to this track' });
+        await timeKaraokeLyrics(id, found, ctl.signal);
+      }
+    }
+    await setFetch(id, { state: 'done', stage: null, progress: 100 });
+    queueDetails(id, true);
+  } catch (e) {
+    if (ctl.signal.aborted) return; // deleted meanwhile
+    console.error(`[karaoke ${id}]`, e.message);
+    await setFetch(id, { state: 'error', stage: null, error: e.message }).catch(() => {});
+  } finally {
+    fetching.delete(id);
+  }
+}
+
+/**
+ * Lyrics for a new karaoke song: the same song already in the library (its lyrics may have been
+ * corrected and synced by hand), else LRCLIB, preferring synced lyrics timed to a recording of
+ * the original's length. Writes lyrics.lrc. Returns { synced, from: 'library', song } or
+ * { synced, from: 'lrclib', duration }, or null when none were found.
+ */
+async function findKaraokeLyrics(id) {
+  const meta = await readMeta(id);
+  for (const s of await listSongs()) {
+    if (s.id === id || s.kind === 'karaoke' || !sameName(meta, s) || s.lyricsState !== 'synced') continue;
+    await fsp.writeFile(path.join(songDir(id), 'lyrics.lrc'), await readLyrics(s.id));
+    console.log(`[karaoke ${id}] lyrics copied from the library song “${s.title}”`);
+    return { synced: true, from: 'library', song: s };
+  }
+  try {
+    const qs = new URLSearchParams({ track_name: meta.title });
+    if (meta.artist) qs.set('artist_name', meta.artist);
+    const r = await fetch(`https://lrclib.net/api/search?${qs}`, { headers: { 'User-Agent': 'LocalKaraoke/0.1' }, signal: AbortSignal.timeout(10_000) });
+    if (!r.ok) return null;
+    const hit = pickLyrics(await r.json(), { title: meta.title, artist: meta.artist, duration: meta.source?.originalDuration || meta.duration });
+    if (!hit) return null;
+    await fsp.writeFile(path.join(songDir(id), 'lyrics.lrc'), hit.text);
+    console.log(`[karaoke ${id}] lyrics from LRCLIB (${hit.synced ? 'synced' : 'plain'})`);
+    return { synced: hit.synced, from: 'lrclib', duration: hit.duration };
+  } catch (e) {
+    console.error(`[karaoke ${id}] lyrics:`, e.message);
+    return null;
+  }
+}
+
+/**
+ * Lyrics are timed to the original recording; the karaoke track may start earlier or later and
+ * run a little faster or slower. Align the two recordings (server/align.mjs) and move every
+ * timestamp. The original is the library's copy the lyrics came from, else the official audio,
+ * downloaded for this and deleted after. Untouched when the match isn't convincing.
+ */
+async function timeKaraokeLyrics(id, found, signal) {
+  const meta = await readMeta(id);
+  const dir = songDir(id);
+  const karaoke = path.join(dir, meta.original);
+  const tmp = path.join(dir, '.reference');
+  let reference = null, source;
+  try {
+    if (found.from === 'library') {
+      reference = path.join(songDir(found.song.id), found.song.original);
+      source = { from: 'library', song: found.song.id };
+    } else {
+      const want = { title: meta.title, artist: meta.artist };
+      const videos = await searchVideos(`${meta.artist} ${meta.title} official audio`.trim(), 10);
+      const v = pickOriginal(videos, want, found.duration || meta.source?.originalDuration);
+      if (!v) {
+        console.log(`[karaoke ${id}] no original recording found to time the lyrics with`);
+        return setAlign(id, { state: 'skipped', reason: 'No original recording found to time the lyrics with' });
+      }
+      await fsp.mkdir(tmp, { recursive: true });
+      console.log(`[karaoke ${id}] original for timing: ${v.title} (${v.channel})`);
+      reference = path.join(tmp, await downloadAudio(v.id, tmp, 'original', null, signal));
+      source = { from: 'youtube', videoId: v.id, videoTitle: v.title };
+    }
+    const r = await alignFiles(reference, karaoke);
+    console.log(`[karaoke ${id}] alignment: shift ${r.shift.toFixed(2)} s, tempo ×${r.tempo.toFixed(3)}, residual ${r.residual.toFixed(2)} s → ${r.trusted ? 'applied' : 'not trusted'}`);
+    const stats = { shift: +r.shift.toFixed(2), tempo: +r.tempo.toFixed(3), residual: +r.residual.toFixed(2), ...source };
+    if (!r.trusted) return setAlign(id, { state: 'skipped', reason: 'The original and this track did not match clearly', ...stats });
+    const lrcFile = path.join(dir, 'lyrics.lrc');
+    const before = await fsp.readFile(lrcFile, 'utf8');
+    await fsp.writeFile(path.join(dir, 'lyrics.before-align.lrc'), before);
+    await fsp.writeFile(lrcFile, warpLrc(before, r.warp));
+    await setAlign(id, { state: 'done', ...stats });
+  } catch (e) {
+    if (signal?.aborted) throw e;
+    console.error(`[karaoke ${id}] timing the lyrics:`, e.message);
+    await setAlign(id, { state: 'failed', reason: e.message });
+  } finally {
+    await fsp.rm(tmp, { recursive: true, force: true });
+  }
+}
+
+async function setAlign(id, align) {
+  const meta = await readMeta(id);
+  meta.align = { ...align, at: new Date().toISOString() };
+  await writeMeta(meta);
 }
 
 async function createSong(req, res, url) {

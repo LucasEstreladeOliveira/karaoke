@@ -5,7 +5,7 @@ import { api, esc, fmtTime, toast, prefs, syncProgress } from './api.js';
 import { parseLrc } from './lrc.js';
 import { Stage, lineEnd } from './stage.js';
 import { Mic, SETUPS } from './mic.js';
-import { Scorer, pitchCredit, LEVELS } from './score.js';
+import { Scorer, pitchCredit, LEVELS, pitchlessRef } from './score.js';
 import { notesFromMelody, gateMelody, MELODY_ALGO } from './pitch.js';
 import { revealScore, CHEERS } from './reveal.js';
 import { LineRecorder, wav16k } from './listen.js';
@@ -254,7 +254,7 @@ export class SingView {
       this.wordsAvailable = !!st.words;
       this.paintMicPanel();
       // Not split by Demucs yet: ask for it now, ahead of the background queue.
-      if (st.demucs && this.engine.quality !== 'demucs') {
+      if (st.demucs && !['demucs', 'karaoke'].includes(this.engine.quality)) {
         api.separate(id, true).then(() => this.watchStems()).catch(() => {});
       }
     }).catch(() => {});
@@ -265,6 +265,15 @@ export class SingView {
     const q = this.engine.quality;
     const st = this.song?.stems || {};
     const busy = q !== 'demucs' && (st.state === 'queued' || st.state === 'running');
+    this.$('.vocal').closest('.slider').hidden = q === 'karaoke'; // no guide vocal in a karaoke track
+    if (q === 'karaoke') {
+      const v = this.song?.source || {};
+      tag.textContent = 'Karaoke track';
+      tag.className = 'mode-tag stems';
+      tag.title = v.videoTitle ? `From the YouTube video “${v.videoTitle}”${v.channel ? ` by ${v.channel}` : ''}.` : 'A karaoke version of the song: no lead vocal.';
+      tag.onclick = null;
+      return;
+    }
     tag.textContent = this.stemsReady ? 'Studio stems ready: click to switch'
       : busy ? (st.state === 'running' ? `Removing the voice ${st.progress || 0}%` : 'Removing the voice: waiting')
       : { demucs: 'Studio stems', split: 'Vocals reduced', filter: 'Basic vocal cut' }[q];
@@ -349,6 +358,8 @@ export class SingView {
 
   /** Load the reference melody, or extract it (once) from the vocals or the mix. */
   async prepareMelody(id) {
+    // A karaoke track has no lead vocal to take the melody from: score it without pitch.
+    if (this.engine.quality === 'karaoke') return this.useMelody({ source: 'karaoke', pitchless: true });
     // Best melody source available now: Demucs vocals > browser-separated vocals > full mix.
     const RANK = { mix: 0, split: 1, stems: 2 };
     const source = { demucs: 'stems', split: 'split', filter: 'mix' }[this.engine.quality];
@@ -378,7 +389,10 @@ export class SingView {
   useMelody(m) {
     this.melody = m;
     this.resetScore();
-    if (!this.notes.length) this.melodyNote('No singing found in this song, so there is nothing to score.');
+    if (m.pitchless) this.melodyNote(this.scorer
+      ? 'Karaoke track: there is no singer to compare your pitch with, so the score is your timing, singing every line and, with Whisper, the words.'
+      : 'Karaoke track: scoring needs synced lyrics.');
+    else if (!this.notes.length) this.melodyNote('No singing found in this song, so there is nothing to score.');
     else if (m.source === 'mix') this.melodyNote('Scores are rough for this song: the melody was guessed from the full mix. Split it with Demucs for accurate scoring.');
     else if (m.source === 'split') this.melodyNote('Scores are approximate: the melody comes from vocals separated in the browser. Demucs makes them exact.');
     else this.melodyNote('');
@@ -389,7 +403,7 @@ export class SingView {
   }
 
   get scoringActive() {
-    return !!(this.mic.on && this.mic.settings.scoring && this.melody && this.notes?.length);
+    return !!(this.mic.on && this.mic.settings.scoring && this.melody && this.scorer);
   }
 
   /**
@@ -410,6 +424,13 @@ export class SingView {
     this.lineIndex = [];
     const kept = [];
     lines.forEach((l, i) => { if (l) { kept.push(l); this.lineIndex.push(i); } });
+    if (this.melody.pitchless) {
+      this.laneLines = kept;
+      if (!kept.length) return;
+      const hop = 0.02;
+      this.scorer = new Scorer(pitchlessRef(kept, this.engine.duration, hop), hop, kept, { level: this.mic.settings.level, pitch: false });
+      return;
+    }
     const ref = gateMelody(this.melody.f0, this.melody.hop, kept);
     this.notes = notesFromMelody(ref, this.melody.hop);
     this.laneLines = kept;
@@ -525,7 +546,7 @@ export class SingView {
         <div class="sc-main"><span class="sc-grade g-${r.grade}">${r.grade}</span><span class="sc-score">0</span></div>
         <p class="sc-cheer g-${r.grade}">${CHEERS[r.grade]}</p>
         ${newBest ? '<p class="sc-best">New best!</p>' : `<p class="sc-prev">Best ${prevBest}</p>`}
-        ${bar('Pitch', r.pitch, pct(r.weights.pitch))}
+        ${r.pitch != null ? bar('Pitch', r.pitch, pct(r.weights.pitch)) : ''}
         ${r.words != null ? bar('Words', r.words, pct(r.weights.words)) : ''}
         ${bar('Timing', r.timing, pct(r.weights.timing))}
         ${bar('Coverage', r.coverage, pct(r.weights.coverage))}
@@ -536,7 +557,7 @@ export class SingView {
         </p>
         ${r.bestLine ? `<p class="sc-line"><span>Best line</span>${lineText(r.bestLine)}</p>` : ''}
         ${r.worstLine ? `<p class="sc-line"><span>Practise</span>${lineText(r.worstLine)}</p>` : ''}
-        ${this.melody.source !== 'stems' ? '<p class="hint">Approximate score: this song has not been split with Demucs yet.</p>' : ''}
+        ${!['stems', 'karaoke'].includes(this.melody.source) ? '<p class="hint">Approximate score: this song has not been split with Demucs yet.</p>' : ''}
         <div class="sc-actions">
           <button class="btn primary" data-act="again">Sing again</button>
           <button class="btn" data-act="library">Library</button>
@@ -568,7 +589,7 @@ export class SingView {
   }
 
   drawLane(t) {
-    const show = this.scoringActive && this.mic.settings.lane;
+    const show = this.scoringActive && this.mic.settings.lane && this.notes.length > 0;
     this.lane.hidden = !show;
     this.root.classList.toggle('with-lane', show);
     if (!show || !this.laneCtx) return;

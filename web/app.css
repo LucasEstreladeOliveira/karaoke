@@ -382,3 +382,25 @@ input[type="range"] { accent-color: var(--accent); }
 .chip.on { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
 .chip.on small { color: inherit; opacity: .7; }
 @media (max-width: 700px) { .search { width: 160px; } }
+
+/* Add a song: find a karaoke version on YouTube */
+.finder { background: var(--panel); border-radius: var(--radius); padding: 16px; margin-bottom: 18px; display: grid; gap: 14px; }
+.find-form { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+.find-q { flex: 1; min-width: 240px; padding: 10px 14px; border-radius: var(--radius); border: 1px solid var(--line); background: var(--panel-2); color: var(--text); font: inherit; }
+.find-q:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
+.find-note { margin: 0; color: var(--muted); font-size: 14px; }
+.find-note.err { color: var(--err); }
+.find-which { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; font-size: 13px; color: var(--muted); }
+.find-which > span { margin-right: 4px; }
+.find-song { display: flex; align-items: center; gap: 12px; margin: 0; }
+.find-song img { width: 44px; height: 44px; border-radius: 6px; object-fit: cover; }
+.videos { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+.video { display: flex; align-items: center; gap: 12px; padding: 8px; border-radius: var(--radius); background: var(--panel-2); }
+.video.best { outline: 1px solid color-mix(in srgb, var(--ok) 60%, transparent); }
+.video.weak { opacity: 0.7; }
+.video img { width: 112px; aspect-ratio: 16 / 9; object-fit: cover; border-radius: 6px; flex: none; }
+.v-text { flex: 1; min-width: 0; display: grid; gap: 3px; justify-items: start; }
+.v-title { font-size: 14px; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
+.v-meta { font-size: 12px; color: var(--muted); }
+.song-main:disabled { cursor: progress; opacity: 0.6; }
+a.btn { text-decoration: none; }

@@ -1,4 +1,5 @@
-// Song library: list, add (button or drag & drop), separate, delete.
+// Song library: list, add (find a karaoke version on YouTube, or an audio file by button or drag &
+// drop), separate, delete.
 
 import { api, esc, fmtTime, toast, syncProgress } from './api.js';
 
@@ -20,17 +21,25 @@ export class Library {
         <div class="brand"><span class="logo">♪</span><h1>Karaoke</h1></div>
         <input class="search" type="search" placeholder="Search songs, artists, albums" aria-label="Search songs, artists or albums">
         <div class="engine-pill" title=""></div>
-        <label class="btn primary add">
-          <input type="file" accept="audio/*,.mp3,.flac,.wav,.m4a,.ogg,.opus" multiple hidden>
-          Add songs
-        </label>
+        <button class="btn primary add-song" aria-expanded="false">Add a song</button>
       </header>
+      <section class="finder" hidden aria-label="Add a song">
+        <form class="find-form">
+          <input class="find-q" type="search" placeholder="Song name, and the artist if you know it" aria-label="Song name" autocomplete="off">
+          <button class="btn primary" type="submit">Find karaoke</button>
+          <label class="btn ghost add">
+            <input type="file" accept="audio/*,.mp3,.flac,.wav,.m4a,.ogg,.opus" multiple hidden>
+            Or add an audio file
+          </label>
+        </form>
+        <div class="find-out"></div>
+      </section>
       <div class="artist-bar" role="toolbar" aria-label="Filter by artist"></div>
       <div class="uploads"></div>
       <ul class="songs" aria-label="Songs"></ul>
       <div class="empty-lib">
-        <p class="big">Drop audio files here to start</p>
-        <p>MP3, FLAC, WAV, M4A or OGG. Name files <code>Artist - Title.mp3</code> and the title fills itself in.</p>
+        <p class="big">Add a song to start</p>
+        <p>Type its name under <b>Add a song</b> and a karaoke version is found for you. Or drop audio files here (MP3, FLAC, WAV, M4A or OGG).</p>
       </div>
       <div class="dropzone"><div>Drop to add to the library</div></div>`;
 
@@ -46,6 +55,11 @@ export class Library {
       this.artist = b.dataset.artist || null;
       this.render();
     });
+    this.finder = root.querySelector('.finder');
+    this.findOut = root.querySelector('.find-out');
+    root.querySelector('.add-song').addEventListener('click', () => this.toggleFinder());
+    root.querySelector('.find-form').addEventListener('submit', (e) => { e.preventDefault(); this.find(); });
+    this.findOut.addEventListener('click', (e) => this.onFindClick(e));
     root.querySelector('.add input').addEventListener('change', (e) => { this.addFiles([...e.target.files]); e.target.value = ''; });
 
     let depth = 0;
@@ -85,7 +99,7 @@ export class Library {
     }
     this.render();
     clearTimeout(this.pollTimer);
-    if (this.songs.some((s) => ['queued', 'running'].includes(s.stems?.state) || ['queued', 'running'].includes(s.sync?.state))) {
+    if (this.songs.some((s) => ['queued', 'running'].includes(s.stems?.state) || ['queued', 'running'].includes(s.sync?.state) || s.fetch?.state === 'running')) {
       this.pollTimer = setTimeout(() => this.refresh(), 2000);
     }
   }
@@ -108,7 +122,15 @@ export class Library {
     const demucs = this.status()?.demucs;
     this.list.innerHTML = songs.map((s) => {
       const st = s.stems?.state || 'none';
-      const stems = st === 'done' ? '<span class="tag ok">Studio stems</span>'
+      const karaoke = s.kind === 'karaoke';
+      const fetchSt = s.fetch?.state;
+      const stems = karaoke
+        ? (fetchSt === 'running' ? (!s.fetch.stage || s.fetch.stage === 'Downloading'
+            ? `<span class="tag busy sync-prog" style="--p:${s.fetch.progress || 0}%">Downloading ${s.fetch.progress || 0}%</span>`
+            : `<span class="tag busy">${esc(s.fetch.stage)}…</span>`)
+          : fetchSt === 'error' ? `<span class="tag err" title="${esc(s.fetch.error)}">Download failed</span>`
+          : `<span class="tag ok" title="${esc(karaokeNote(s))}">Karaoke track</span>`)
+        : st === 'done' ? '<span class="tag ok">Studio stems</span>'
         : st === 'running' ? `<span class="tag busy">Separating ${s.stems.progress || 0}%</span>`
         : st === 'queued' ? '<span class="tag busy">Queued</span>'
         : st === 'error' ? `<span class="tag err" title="${esc(s.stems.error)}">Separation failed</span>`
@@ -122,10 +144,11 @@ export class Library {
         : s.lyricsState === 'plain' ? '<span class="tag warn">Lyrics not synced</span>'
         : '<span class="tag warn">No lyrics</span>';
       const best = s.bestScore ? `<span class="tag song-best" title="Best score">Best ${s.bestScore.score} · ${esc(s.bestScore.grade)}${s.bestScore.level ? ` (${esc(s.bestScore.level[0].toUpperCase() + s.bestScore.level.slice(1))})` : ''}</span>` : '';
-      const canSeparate = demucs && (st === 'none' || st === 'error');
+      const canSeparate = !karaoke && demucs && (st === 'none' || st === 'error');
+      const ready = !karaoke || fetchSt === 'done';
       return `
         <li class="song" data-id="${s.id}">
-          <button class="song-main" data-act="sing" aria-label="Sing ${esc(s.title)}">
+          <button class="song-main" data-act="sing" aria-label="Sing ${esc(s.title)}"${ready ? '' : ' disabled'}>
             <span class="cover${s.coverUrl ? '' : ' none'}" aria-hidden="true">${s.coverUrl ? `<img src="${esc(s.coverUrl)}" alt="" loading="lazy">` : '♪'}<i>▶</i></span>
             <span class="song-text">
               <span class="song-title">${esc(s.title)}</span>
@@ -136,6 +159,8 @@ export class Library {
           <span class="song-tags">${best}${stems}${lyr}</span>
           <span class="song-actions">
             <button class="btn ghost" data-act="edit">Lyrics</button>
+            ${karaoke && fetchSt === 'error' ? '<button class="btn ghost" data-act="refetch">Try again</button>' : ''}
+            ${karaoke && s.source?.url ? `<a class="btn ghost" href="${esc(s.source.url)}" target="_blank" rel="noopener" title="Open the video this track came from">Video</a>` : ''}
             ${canSeparate ? `<button class="btn ghost" data-act="separate">${st === 'error' ? 'Retry split' : 'Split vocals'}</button>` : ''}
             <button class="btn ghost danger" data-act="delete">Delete</button>
           </span>
@@ -170,6 +195,10 @@ export class Library {
     const act = btn.dataset.act;
     if (act === 'sing') location.hash = `#/sing/${id}`;
     if (act === 'edit') location.hash = `#/edit/${id}`;
+    if (act === 'refetch') {
+      try { await api.refetch(id); } catch (err) { toast(err.message, 'error'); }
+      this.refresh();
+    }
     if (act === 'separate') {
       try { await api.separate(id); toast('Vocal separation started'); } catch (err) { toast(err.message, 'error'); }
       this.refresh();
@@ -183,6 +212,98 @@ export class Library {
       }
       try { await api.remove(id); toast('Song deleted'); } catch (err) { toast(err.message, 'error'); }
       this.refresh();
+    }
+  }
+
+  // ------------------------------------------------------------ finding karaoke versions
+
+  toggleFinder(open = this.finder.hidden) {
+    this.finder.hidden = !open;
+    this.root.querySelector('.add-song').setAttribute('aria-expanded', String(open));
+    if (open) this.root.querySelector('.find-q').focus();
+  }
+
+  async find() {
+    const q = this.root.querySelector('.find-q').value.trim();
+    if (!q) return;
+    if (this.status()?.youtube === false) {
+      this.findOut.innerHTML = '<p class="find-note">Finding karaoke versions needs yt-dlp. Run <code>scripts/install-ytdlp.sh</code>, restart the server, and try again.</p>';
+      return;
+    }
+    const ticket = (this.findTicket = (this.findTicket || 0) + 1);
+    this.findOut.innerHTML = '<p class="find-note">Looking for karaoke versions…</p>';
+    try {
+      const r = await api.findSong(q);
+      if (ticket !== this.findTicket) return;
+      this.found = r;
+      this.renderFound();
+    } catch (e) {
+      if (ticket === this.findTicket) this.findOut.innerHTML = `<p class="find-note err">${esc(e.message)}</p>`;
+    }
+  }
+
+  /** Another song of the same name was meant: search its karaoke versions. */
+  async pickSong(i) {
+    const song = this.found.songs[i];
+    const ticket = (this.findTicket = (this.findTicket || 0) + 1);
+    this.found = { ...this.found, song, videos: [], best: null, loading: true };
+    this.renderFound();
+    try {
+      const r = await api.findVideos(song);
+      if (ticket !== this.findTicket) return;
+      this.found = { ...this.found, ...r, songs: this.found.songs, loading: false };
+    } catch (e) {
+      this.found = { ...this.found, loading: false, error: e.message };
+    }
+    this.renderFound();
+  }
+
+  renderFound() {
+    const { songs = [], song, videos = [], best, loading, error } = this.found;
+    const same = (a, b) => fold(a.title) === fold(b.title) && fold(a.artist) === fold(b.artist);
+    const which = songs.length > 1 ? `
+      <div class="find-which"><span>Which song?</span>${songs.map((s, i) => `
+        <button class="chip${same(s, song) ? ' on' : ''}" data-song="${i}" aria-pressed="${same(s, song)}">${esc(s.title)} <small>${esc(s.artist)}${s.year ? ` · ${esc(s.year)}` : ''}</small></button>`).join('')}
+      </div>` : '';
+    const head = `<p class="find-song">${song.cover ? `<img src="${esc(song.cover)}" alt="">` : ''}<span><b>${esc(song.title)}</b>${song.artist ? ` · ${esc(song.artist)}` : ''}${song.duration ? ` · ${fmtTime(song.duration)}` : ''}</span></p>`;
+    const list = loading ? '<p class="find-note">Looking for karaoke versions…</p>'
+      : error ? `<p class="find-note err">${esc(error)}</p>`
+      : !videos.length ? '<p class="find-note">No karaoke versions found. Try other words, or add an audio file.</p>'
+      : `<ul class="videos">${videos.map((v) => `
+        <li class="video${v.id === best ? ' best' : ''}${v.score < 8 ? ' weak' : ''}">
+          <img src="${esc(v.thumb)}" alt="" loading="lazy">
+          <span class="v-text">
+            <span class="v-title">${esc(v.title)}</span>
+            <span class="v-meta">${esc(v.channel)} · ${fmtTime(v.duration)}${v.views ? ` · ${fmtViews(v.views)} views` : ''}</span>
+            ${v.id === best ? '<span class="tag ok">Best match</span>' : v.score < 8 ? '<span class="tag warn">May not be a karaoke track</span>' : ''}
+          </span>
+          <a class="btn ghost" href="${esc(v.url)}" target="_blank" rel="noopener">Watch</a>
+          <button class="btn${v.id === best ? ' primary' : ''}" data-video="${esc(v.id)}">Add</button>
+        </li>`).join('')}</ul>`;
+    this.findOut.innerHTML = which + head + list;
+  }
+
+  async onFindClick(e) {
+    const s = e.target.closest('[data-song]');
+    if (s) return this.pickSong(Number(s.dataset.song));
+    const b = e.target.closest('[data-video]');
+    if (!b) return;
+    const v = this.found.videos.find((x) => x.id === b.dataset.video);
+    const song = this.found.song;
+    b.disabled = true;
+    try {
+      const r = await api.addKaraoke({
+        videoId: v.id, videoTitle: v.title, channel: v.channel, videoDuration: v.duration,
+        title: song.title, artist: song.artist, album: song.album, year: song.year, originalDuration: song.duration,
+      });
+      toast(r.duplicate ? `That video is already in your library as “${r.title}”` : `Adding ${song.title}: downloading the karaoke track`);
+      this.toggleFinder(false);
+      this.findOut.innerHTML = '';
+      this.root.querySelector('.find-q').value = '';
+      await this.refresh();
+    } catch (err) {
+      toast(err.message, 'error');
+      b.disabled = false;
     }
   }
 
@@ -203,6 +324,20 @@ export class Library {
       await this.refresh();
     }
   }
+}
+
+/** Where a karaoke track came from, and how its lyrics were timed. */
+function karaokeNote(s) {
+  const v = s.source?.videoTitle ? `From “${s.source.videoTitle}”${s.source.channel ? ` by ${s.source.channel}` : ''}.` : 'A karaoke version.';
+  const a = s.align;
+  const timed = a?.state === 'done'
+    ? ` Lyrics timed to this track${Math.abs(a.shift) >= 0.05 ? ` (${a.shift > 0 ? 'later' : 'earlier'} by ${Math.abs(a.shift).toFixed(1)} s` + (Math.abs(a.tempo - 1) >= 0.005 ? `, ${Math.abs((a.tempo - 1) * 100).toFixed(1)}% ${a.tempo > 1 ? 'slower' : 'faster'})` : ')') : ''}.`
+    : a?.reason ? ` Lyrics not re-timed: ${a.reason}.` : '';
+  return v + timed;
+}
+
+function fmtViews(n) {
+  return n >= 1e6 ? `${(n / 1e6).toFixed(n >= 1e7 ? 0 : 1)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}k` : String(n);
 }
 
 function hasFiles(e) { return [...(e.dataTransfer?.types || [])].includes('Files'); }

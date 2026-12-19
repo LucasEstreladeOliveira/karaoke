@@ -1,6 +1,6 @@
 // Lyrics editor: paste or find lyrics, then tap along with the song to time each line.
 
-import { api, esc, fmtTime, toast, syncProgress } from './api.js';
+import { api, esc, fmtTime, toast, syncProgress, prefs } from './api.js';
 import { parseLrc, toLrc, formatStamp } from './lrc.js';
 
 const TAP_LEAD = 0.15; // people tap a little after a line starts; pull stamps back by this much
@@ -150,12 +150,14 @@ export class Editor {
     this.renderLines();
     document.title = `Lyrics · ${s.title}`;
     this.paintSync();
-    api.status().then((st) => { if (this.song?.id === id) this.$('.ed-autosync').hidden = !st.whisper; }).catch(() => {});
+    // Whisper times lyrics by listening to the singer; a karaoke track has none.
+    api.status().then((st) => { if (this.song?.id === id) this.$('.ed-autosync').hidden = !st.whisper || s.kind === 'karaoke'; }).catch(() => {});
 
     this.$('.ed-play').disabled = true;
     try {
       await this.engine.load(s);
       this.engine.vocal = Number(this.$('.ed-vocal').value);
+      this.$('.ed-vocal').closest('label').hidden = s.kind === 'karaoke'; // no vocal in a karaoke track
     } catch (e) {
       toast(`Could not load audio: ${e.message}`, 'error');
     }
@@ -174,7 +176,7 @@ export class Editor {
     if (this.dirty) await this.save(true);
     this.closeSearch();
     // Restore the user's singing level for the sing view.
-    try { this.engine.vocal = JSON.parse(localStorage.getItem('karaoke.vocal')) ?? 0.1; } catch { this.engine.vocal = 0.1; }
+    this.engine.vocal = prefs.get('vocalLevel', 0.03);
     this.song = null;
   }
 

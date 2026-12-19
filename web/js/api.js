@@ -21,6 +21,10 @@ export const api = {
   sync: (id) => fetch(`/api/songs/${id}/sync`, { method: 'POST' }).then(json),
   hear: (id, wav) => fetch(`/api/songs/${id}/hear`, { method: 'POST', headers: { 'Content-Type': 'audio/wav' }, body: wav }).then(json),
   warmWords: () => fetch('/api/words/warm', { method: 'POST' }).then(json),
+  findSong: (q) => fetch(`/api/find?${new URLSearchParams({ q })}`).then(json),
+  findVideos: (song) => fetch(`/api/find/videos?${new URLSearchParams({ title: song.title, artist: song.artist || '', duration: song.duration || '' })}`).then(json),
+  addKaraoke: (body) => fetch('/api/songs/karaoke', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }).then(json),
+  refetch: (id) => fetch(`/api/songs/${id}/fetch`, { method: 'POST' }).then(json),
   separate: (id, first = false) => fetch(`/api/songs/${id}/separate${first ? '?first=1' : ''}`, { method: 'POST' }).then(json),
   searchLyrics: (params) => fetch(`/api/lyrics/search?${new URLSearchParams(params)}`).then(json),
 

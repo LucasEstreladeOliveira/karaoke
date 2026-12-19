@@ -39,7 +39,7 @@ impl KaraokeApp {
             }
             LoadStatus::Idle => {
                 // Output was reopened at a new rate: reload.
-                self.engine.load(self.lib.original_path(&s.song), self.lib.stem_paths(&s.song));
+                self.engine.load(self.lib.original_path(&s.song), self.lib.stem_paths(&s.song), s.song.is_karaoke());
                 return;
             }
             LoadStatus::Ready => {}
@@ -189,6 +189,7 @@ impl KaraokeApp {
                                 }
                                 match self.engine.mode() {
                                     Some(Mode::Stems) => self.tag(ui, "Studio stems", t.ok),
+                                    Some(Mode::Plain) => self.tag(ui, "Karaoke track", t.ok),
                                     _ => {
                                         ui.scope(|ui| self.tag(ui, "Basic vocal cut", t.warn)).response.on_hover_text(
                                             "The centre of the stereo mix is filtered out. Split the song with Demucs for a much cleaner result.",
@@ -252,20 +253,23 @@ impl KaraokeApp {
                             }
                             ui.add_space(12.0);
                             ui.spacing_mut().slider_width = 130.0;
-                            ui.label(RichText::new("Guide vocal").color(t.muted)).on_hover_text("↑ / ↓");
-                            let mut v = self.engine.vocal();
-                            if ui
-                                .add(
-                                    // Logarithmic so the quiet end (1-10%) gets most of the travel.
-                                    egui::Slider::new(&mut v, 0.0..=1.0)
-                                        .logarithmic(true)
-                                        .smallest_positive(0.01)
-                                        .custom_formatter(|x, _| format!("{:.0}%", x * 100.0)),
-                                )
-                                .changed()
-                            {
-                                self.engine.set_vocal(v);
-                                self.save_settings();
+                            let karaoke = self.engine.mode() == Some(Mode::Plain); // no guide vocal to set
+                            if !karaoke {
+                                ui.label(RichText::new("Guide vocal").color(t.muted)).on_hover_text("↑ / ↓");
+                                let mut v = self.engine.vocal();
+                                if ui
+                                    .add(
+                                        // Logarithmic so the quiet end (1-10%) gets most of the travel.
+                                        egui::Slider::new(&mut v, 0.0..=1.0)
+                                            .logarithmic(true)
+                                            .smallest_positive(0.01)
+                                            .custom_formatter(|x, _| format!("{:.0}%", x * 100.0)),
+                                    )
+                                    .changed()
+                                {
+                                    self.engine.set_vocal(v);
+                                    self.save_settings();
+                                }
                             }
                             ui.add_space(12.0);
                             ui.label(RichText::new("Music").color(t.muted));

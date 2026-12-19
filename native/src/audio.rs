@@ -117,6 +117,8 @@ pub enum Mode {
     Stems,
     /// Original mix through the centre-cut filter.
     Fallback,
+    /// A karaoke track (no lead vocal), played as it is.
+    Plain,
 }
 
 struct Tracks {
@@ -305,7 +307,7 @@ impl Engine {
     }
 
     /// Start decoding a song in the background. Poll `status()`.
-    pub fn load(&mut self, original: PathBuf, stems: Option<(PathBuf, PathBuf)>) {
+    pub fn load(&mut self, original: PathBuf, stems: Option<(PathBuf, PathBuf)>, plain: bool) {
         self.stop();
         *self.shared.tracks.lock().unwrap() = None;
         self.mode = None;
@@ -330,7 +332,7 @@ impl Engine {
                 } else {
                     let a = decode(&original, rate, &shared.load_progress)?;
                     let frames = (a.len() / 2) as u64;
-                    Ok(Tracks { mode: Mode::Fallback, a, b: None, frames })
+                    Ok(Tracks { mode: if plain { Mode::Plain } else { Mode::Fallback }, a, b: None, frames })
                 }
             })();
             if shared.load_generation.load(Relaxed) != generation {
@@ -613,6 +615,10 @@ where
                                     let (cl, cr) = cut.process(t.a[i], t.a[i + 1], gv);
                                     l = cl * gm;
                                     r = cr * gm;
+                                }
+                                Mode::Plain => {
+                                    l = t.a[i] * gm;
+                                    r = t.a[i + 1] * gm;
                                 }
                             }
                             l *= fd;

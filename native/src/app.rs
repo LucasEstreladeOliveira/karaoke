@@ -273,9 +273,14 @@ impl KaraokeApp {
                 View::Library
             }
             Nav::Sing(id) => match self.lib.read(&id) {
+                Ok(song) if !song.playable() => {
+                    self.toast_err("This karaoke track is still downloading (or its download failed). Check the web app.".to_string());
+                    self.rescan();
+                    View::Library
+                }
                 Ok(song) => {
                     let lyrics = crate::lrc::parse(&self.lib.lyrics(&id), false);
-                    self.engine.load(self.lib.original_path(&song), self.lib.stem_paths(&song));
+                    self.engine.load(self.lib.original_path(&song), self.lib.stem_paths(&song), song.is_karaoke());
                     if self.settings.fullscreen_when_singing {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
                     }
@@ -310,7 +315,7 @@ impl KaraokeApp {
                     let text = self.lib.lyrics(&id);
                     let lines = crate::lrc::parse(&text, true).lines;
                     let target = lines.iter().position(|l| l.time.is_none()).unwrap_or(0);
-                    self.engine.load(self.lib.original_path(&song), self.lib.stem_paths(&song));
+                    self.engine.load(self.lib.original_path(&song), self.lib.stem_paths(&song), song.is_karaoke());
                     let search = text.trim().is_empty().then(|| SearchState {
                         query: [song.artist.as_str(), song.title.as_str()]
                             .iter()
