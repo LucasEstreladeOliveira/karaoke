@@ -17,6 +17,8 @@ import { lookupSong, fetchImage } from './metadata.mjs';
 import { duplicateGroups, sameName, wantsAutoSync, lyricWords } from './library-tools.mjs';
 import { findYtDlp, searchVideos, downloadAudio, identifySong, rankVideos, pickLyrics, pickOriginal, pickOriginals, GOOD_ENOUGH } from './karaoke.mjs';
 import { alignFiles, warpLrc, warpMelody, decodeMono } from './align.mjs';
+import { Party } from './party.mjs';
+import { qrSvg } from './qr.mjs';
 import { extractMelody, MELODY_ALGO } from '../web/js/pitch.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -657,6 +659,34 @@ async function handleApi(req, res, url) {
     return send(res, 200, { demucs: !!bin, whisper: whisperReady(), words: hearAvailable(), youtube: !!findYtDlp(), model: MODEL, library: LIBRARY, platform: process.platform, queue: queue.length + (working ? 1 : 0) });
   }
 
+  // ---------- Party queue (host side; guests use the party's own server, see party.mjs) ----------
+  if (parts[0] === 'party' && !parts[1]) {
+    if (req.method === 'GET') return send(res, 200, party.view());
+    if (req.method === 'POST') {
+      const body = await readJson(req);
+      if (typeof body.on === 'boolean') await party.setOn(body.on);
+      return send(res, 200, party.view());
+    }
+  }
+  if (parts[0] === 'party' && parts[1] === 'qr' && req.method === 'GET') {
+    const link = party.guestUrl;
+    if (!party.on || !link) return send(res, 404, { error: 'Party mode is off, or this computer has no network address' });
+    return send(res, 200, qrSvg(link), { 'Content-Type': 'image/svg+xml' });
+  }
+  if (parts[0] === 'queue') {
+    const item = parts[1];
+    if (!item && req.method === 'GET') return send(res, 200, party.view());
+    if (!item && req.method === 'POST') {
+      const body = await readJson(req);
+      await party.add({ songId: String(body.songId || ''), name: body.name });
+      return send(res, 201, party.view());
+    }
+    if (item && !parts[2] && req.method === 'DELETE') { await party.remove(item); return send(res, 200, party.view()); }
+    if (item && parts[2] === 'move' && req.method === 'POST') { await party.move(item, (await readJson(req)).index); return send(res, 200, party.view()); }
+    if (item && parts[2] === 'start' && req.method === 'POST') { const it = await party.start(item); return send(res, 200, { ...party.view(), started: it }); }
+    return send(res, 405, { error: 'Method not allowed' });
+  }
+
   if (parts[0] === 'lyrics' && parts[1] === 'search' && req.method === 'GET') {
     const q = url.searchParams.get('q') || '';
     const track = url.searchParams.get('track') || '';
@@ -777,6 +807,7 @@ async function handleApi(req, res, url) {
       if (si >= 0) syncQueue.splice(si, 1);
       if (syncing?.id === id) syncing.child?.kill();
       await fsp.rm(songDir(id), { recursive: true, force: true });
+      await party.dropSong(id);
       return send(res, 200, { ok: true });
     }
     return send(res, 405, { error: 'Method not allowed' });
@@ -1322,6 +1353,20 @@ const server = http.createServer(async (req, res) => {
 });
 
 await fsp.mkdir(LIBRARY, { recursive: true });
+const party = new Party({
+  file: path.join(LIBRARY, '.party.json'),
+  port: Number(process.env.KARAOKE_PARTY_PORT) || PORT + 1,
+  webDir: WEB,
+  songs: listSongs,
+  coverFile: async (id) => {
+    if (!validId(id)) return null;
+    try {
+      const meta = await readMeta(id);
+      return meta.cover && fs.existsSync(path.join(songDir(id), meta.cover)) ? path.join(songDir(id), meta.cover) : null;
+    } catch { return null; }
+  },
+});
+await party.load();
 server.listen(PORT, HOST, async () => {
   console.log(`Karaoke running at http://${HOST === '0.0.0.0' ? 'localhost' : HOST}:${PORT}`);
   console.log(`Library: ${LIBRARY}`);

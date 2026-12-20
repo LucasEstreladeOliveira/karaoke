@@ -10,6 +10,7 @@ import { notesFromMelody, gateMelody, MELODY_ALGO } from './pitch.js';
 import { revealScore, CHEERS } from './reveal.js';
 import { LineRecorder, wav16k } from './listen.js';
 import { wordCredit } from './words.js';
+import { NextUp, takeAutoplay } from './party.js';
 
 const WORDS_TAIL = 0.6;    // keep recording this long after a line ends (singers run late)
 const WORDS_BACKLOG = 3;   // lines waiting for Whisper before new ones are skipped
@@ -197,7 +198,14 @@ export class SingView {
       this.paintPlay();
       if (this.stemsReady && !engine.playing && !this.swapping) this.useStems();
     });
-    engine.addEventListener('ended', () => { this.root.classList.add('ended'); this.finishScore(); this.wake(); });
+    this.nextUp = new NextUp(root);
+    engine.addEventListener('ended', () => {
+      const scoring = this.scoringActive;
+      this.root.classList.add('ended');
+      this.finishScore();
+      this.wake();
+      this.nextUp.songEnded({ scoring }); // party queue: the next song, with a countdown
+    });
 
     this.onKey = (e) => this.key(e);
     this.onMove = () => this.wake();
@@ -208,6 +216,7 @@ export class SingView {
   async show(id) {
     this.root.classList.remove('ended');
     this.hideScoreCard();
+    this.nextUp.cancel();
     this.$('.loading').classList.add('on');
     document.addEventListener('keydown', this.onKey);
     document.addEventListener('pointermove', this.onMove);
@@ -260,6 +269,7 @@ export class SingView {
     this.paintPlay();
     this.loop();
     if (this.mic.settings.enabled) this.toggleMic(this.mic.settings.deviceId, true);
+    if (takeAutoplay(id)) this.engine.play().catch(() => {}); // started from the party queue
     this.paintMicPanel();
     this.wake();
     this.prepareMelody(s.id);
@@ -353,6 +363,7 @@ export class SingView {
 
   hide() {
     cancelAnimationFrame(this.raf);
+    this.nextUp.cancel();
     this.recorder?.stop();
     this.wordJobs.clear();
     this.wordsWarm = false;
@@ -788,7 +799,7 @@ export class SingView {
     b.textContent = this.engine.playing ? '❚❚' : '▶';
     b.setAttribute('aria-label', this.engine.playing ? 'Pause (Space)' : 'Play (Space)');
     this.root.classList.toggle('playing', this.engine.playing);
-    if (this.engine.playing) { this.root.classList.remove('ended'); this.hideScoreCard(); }
+    if (this.engine.playing) { this.root.classList.remove('ended'); this.hideScoreCard(); this.nextUp.cancel(); }
     this.wake();
   }
 

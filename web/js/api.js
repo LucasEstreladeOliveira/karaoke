@@ -27,6 +27,12 @@ export const api = {
   refetch: (id) => fetch(`/api/songs/${id}/fetch`, { method: 'POST' }).then(json),
   separate: (id, first = false) => fetch(`/api/songs/${id}/separate${first ? '?first=1' : ''}`, { method: 'POST' }).then(json),
   searchLyrics: (params) => fetch(`/api/lyrics/search?${new URLSearchParams(params)}`).then(json),
+  party: () => fetch('/api/party').then(json),
+  setParty: (on) => fetch('/api/party', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ on }) }).then(json),
+  queueAdd: (songId, name) => fetch('/api/queue', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ songId, name }) }).then(json),
+  queueRemove: (item) => fetch(`/api/queue/${item}`, { method: 'DELETE' }).then(json),
+  queueMove: (item, index) => fetch(`/api/queue/${item}/move`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ index }) }).then(json),
+  queueStart: (item) => fetch(`/api/queue/${item}/start`, { method: 'POST' }).then(json),
 
   /** Upload one audio file with progress (fetch has no upload progress, so XHR). */
   upload(file, onProgress) {

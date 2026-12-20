@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#0d0e12">
+  <title>Karaoke party</title>
+  <link rel="stylesheet" href="/guest.css">
+</head>
+<body>
+  <header class="top">
+    <div class="brand"><span class="logo">♪</span><h1>Karaoke party</h1></div>
+    <label class="who">
+      <span>Your name</span>
+      <input class="name" type="text" maxlength="30" autocomplete="nickname" placeholder="Type your name" enterkeyhint="done">
+    </label>
+  </header>
+
+  <section class="now" hidden>
+    <p class="label">Now singing</p>
+    <p class="now-song"></p>
+  </section>
+
+  <section class="queue-box">
+    <h2>Queue <span class="count"></span></h2>
+    <ol class="queue"></ol>
+    <p class="queue-empty">Nobody is waiting. Pick a song below and you're next!</p>
+  </section>
+
+  <section class="pick">
+    <h2>Add a song</h2>
+    <input class="search" type="search" placeholder="Search songs or artists" aria-label="Search songs or artists" enterkeyhint="search">
+    <ul class="songs"></ul>
+    <p class="songs-empty" hidden>No songs match.</p>
+  </section>
+
+  <p class="offline" hidden>Can't reach the karaoke computer. Is party mode still on, and are you on the same Wi-Fi?</p>
+  <div class="toast" role="status" aria-live="polite" hidden></div>
+  <script type="module" src="/guest.js"></script>
+</body>
+</html>

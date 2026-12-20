@@ -2,6 +2,7 @@
 // drop), separate, delete.
 
 import { api, esc, fmtTime, toast, syncProgress, jobLabel } from './api.js';
+import { PartyPanel } from './party.js';
 
 /** Lower case without accents, for searching: "Lilás" → "lilas". */
 const fold = (s) => String(s ?? '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
@@ -21,8 +22,11 @@ export class Library {
         <div class="brand"><span class="logo">♪</span><h1>Karaoke</h1></div>
         <input class="search" type="search" placeholder="Search songs, artists, albums" aria-label="Search songs, artists or albums">
         <div class="engine-pill" title=""></div>
+        <button class="btn party-btn" aria-expanded="false" title="Let guests add songs from their phones">Party</button>
         <button class="btn primary add-song" aria-expanded="false">Add a song</button>
       </header>
+      <section class="party" hidden aria-label="Party queue"></section>
+      <div class="up-next" hidden></div>
       <section class="finder" hidden aria-label="Add a song">
         <form class="find-form">
           <input class="find-q" type="search" placeholder="Song name, and the artist if you know it" aria-label="Song name" autocomplete="off">
@@ -72,14 +76,16 @@ export class Library {
     });
 
     this.list.addEventListener('click', (e) => this.onClick(e));
+    this.party = new PartyPanel(root);
   }
 
   async show() {
     this.renderPill();
+    this.party.show();
     await this.refresh();
   }
 
-  hide() { clearTimeout(this.pollTimer); }
+  hide() { clearTimeout(this.pollTimer); this.party.hide(); }
 
   renderPill() {
     const s = this.status();

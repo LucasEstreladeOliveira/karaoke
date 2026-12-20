@@ -178,11 +178,25 @@ Environment knobs: `KARAOKE_DEMUCS` (path to the binary), `KARAOKE_DEMUCS_MODEL`
 | F | Full screen |
 | Esc | Back to the library |
 
+## Party queue: guests add songs from their phones (web app)
+
+So nobody has to take over the computer between songs.
+
+1. In the library, click **Party**, then **Turn on party mode**. A QR code and an address (like `http://192.168.1.20:7778`) appear.
+2. Guests on the same Wi-Fi scan the code (or type the address), type their name once, and tap **Add** next to a song. They see the queue and their place in it ("You're #3"), and can **Take back** their own songs. Up to 3 songs per phone can wait at a time. Only songs ready to sing are offered (with lyrics, and downloaded if they're karaoke tracks).
+3. The library shows **Up next** with **Sing now**. In the party panel the host can move songs up or down, remove them, or start any of them.
+4. When a song ends, the sing view shows **Next: song · name** with a countdown (20 s while a score is revealed, 10 s otherwise), then opens and plays it. **Sing now** skips the wait, **Skip** takes the song off the queue, and **Wait** stops the countdown. With party mode on, the QR code shows there too, so new guests can join between songs.
+
+The queue is saved to `<library>/.party.json`, so it survives a restart, and party mode turns itself back on.
+
+**Who can do what.** The app itself still only listens on this computer. Party mode opens a second, small server on the network (port 7778, or `KARAOKE_PARTY_PORT`) that serves only the guest page, the song list with covers, and the queue. Guests can add songs and take back their own, and that's all: there is no way from a phone to delete songs, edit lyrics, play anything or change settings. Turning party mode off closes it. The first time, macOS may ask whether Node can accept incoming connections: allow it, or phones can't connect. On Linux, open the port in the firewall if one is on (`sudo ufw allow 7778/tcp`).
+
+The Linux app doesn't show the queue yet; run the web app for parties.
+
 ## Ideas for later
 
 * Key change (pitch shift without changing tempo), via Rubber Band.
 * Automatic lyric timing from the separated vocal track (WhisperX forced alignment).
-* A queue, and adding songs from a phone on the same Wi-Fi.
 * macOS `.app` bundle.
 
 ## Duplicates
