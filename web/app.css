@@ -136,7 +136,12 @@ input[type="range"] { accent-color: var(--accent); }
 .offset { display: flex; align-items: center; gap: 2px; font-size: 13px; color: var(--muted); margin-left: auto; }
 .offset > span { margin-right: 6px; }
 .offset .btn { height: 30px; padding: 0 10px; font-size: 13px; }
-.offset output { min-width: 3.6em; text-align: center; color: var(--text); font-variant-numeric: tabular-nums; }
+.offset .btn.off-now { margin-left: 6px; }
+.off-in { width: 4.6em; height: 30px; padding: 0 4px; text-align: center; font: inherit; color: var(--text); font-variant-numeric: tabular-nums;
+  background: transparent; border: 1px solid transparent; border-radius: 6px; -moz-appearance: textfield; }
+.off-in::-webkit-inner-spin-button, .off-in::-webkit-outer-spin-button { -webkit-appearance: none; margin: 0; }
+.off-in:hover, .off-in:focus { border-color: var(--line, rgba(255,255,255,0.2)); }
+.off-in.moved { color: var(--accent); }
 
 .mic-panel { margin-top: 14px; padding: 16px; background: #000a; border: 1px solid var(--line); border-radius: var(--radius); max-width: 560px; margin-left: auto; display: grid; gap: 10px; }
 .mic-panel .hint { margin: 0; }

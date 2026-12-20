@@ -122,6 +122,7 @@ impl KaraokeApp {
             return;
         }
         let pressed = |k: Key| ctx.input(|i| i.key_pressed(k));
+        let shift = ctx.input(|i| i.modifiers.shift);
         let mut any = true;
         if pressed(Key::Space) || pressed(Key::K) {
             self.engine.toggle();
@@ -135,10 +136,13 @@ impl KaraokeApp {
         } else if pressed(Key::ArrowDown) {
             self.engine.set_vocal(vocal_step(self.engine.vocal(), -1.0));
             self.save_settings();
-        } else if pressed(Key::OpenBracket) {
-            nudge(s, 0.1);
-        } else if pressed(Key::CloseBracket) {
-            nudge(s, -0.1);
+        } else if pressed(Key::OpenBracket) || pressed(Key::OpenCurlyBracket) {
+            nudge(s, if shift { 1.0 } else { 0.1 });
+        } else if pressed(Key::CloseBracket) || pressed(Key::CloseCurlyBracket) {
+            nudge(s, if shift { -1.0 } else { -0.1 });
+        } else if pressed(Key::N) {
+            let msg = line_starts_now(s, self.engine.position());
+            self.toast(msg);
         } else if pressed(Key::F) || pressed(Key::F11) {
             let fs = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fs));
@@ -298,15 +302,39 @@ impl KaraokeApp {
                                     }
                                 }
                                 ui.add_space(12.0);
-                                if ui.button("later").on_hover_text("Show lyrics later ( ] )").clicked() {
+                                // Right to left: the visual order is « ‹ offset › » Line starts now.
+                                if ui
+                                    .button("Line starts now")
+                                    .on_hover_text("Press when a line should start: moves all the lyrics so the nearest line starts now ( N )")
+                                    .clicked()
+                                {
+                                    let msg = line_starts_now(s, self.engine.position());
+                                    self.toast(msg);
+                                }
+                                if ui.button("»").on_hover_text("Show lyrics 1 second later ( } )").clicked() {
+                                    nudge(s, -1.0);
+                                }
+                                if ui.button("›").on_hover_text("Show lyrics 0.1 s later ( ] )").clicked() {
                                     nudge(s, -0.1);
                                 }
-                                ui.label(RichText::new(format!("{:+.1}s", s.song.offset)).monospace());
-                                if ui.button("earlier").on_hover_text("Show lyrics earlier ( [ )").clicked() {
+                                let mut off = s.song.offset;
+                                let drag = ui
+                                    .add(egui::DragValue::new(&mut off).speed(0.05).range(-30.0..=30.0).fixed_decimals(1).suffix("s"))
+                                    .on_hover_text(
+                                        "Lyrics offset in seconds: below 0 shows them later (for a track that starts late), \
+                                         above 0 earlier. Drag or click to type.",
+                                    );
+                                if drag.changed() {
+                                    set_offset(s, off);
+                                }
+                                if ui.button("‹").on_hover_text("Show lyrics 0.1 s earlier ( [ )").clicked() {
                                     nudge(s, 0.1);
                                 }
+                                if ui.button("«").on_hover_text("Show lyrics 1 second earlier ( { )").clicked() {
+                                    nudge(s, 1.0);
+                                }
                                 ui.label(RichText::new("Lyrics").color(t.muted))
-                                    .on_hover_text("Move the lyrics if they run ahead of or behind the singer");
+                                    .on_hover_text("Move all the lyrics if they run ahead of or behind the music");
                             });
                         });
                     });
@@ -467,8 +495,38 @@ impl KaraokeApp {
 }
 
 fn nudge(s: &mut SingState, d: f64) {
-    s.song.offset = ((s.song.offset + d) * 10.0).round() / 10.0;
+    set_offset(s, s.song.offset + d);
+}
+
+/// Move all the lyrics: positive shows them earlier, negative later (a track that starts late).
+fn set_offset(s: &mut SingState, v: f64) {
+    s.song.offset = (v.clamp(-30.0, 30.0) * 10.0).round() / 10.0;
     s.offset_changed = Some(Instant::now());
+}
+
+/// "This line starts now": shift every lyric so the line nearest the current lyric time (within
+/// 15 s) starts at `pos` in the track. Returns a message for a toast.
+fn line_starts_now(s: &mut SingState, pos: f64) -> String {
+    if !s.lyrics.synced {
+        return "These lyrics have no timing to move".into();
+    }
+    let lyric_t = pos + s.song.offset;
+    let best = s
+        .lyrics
+        .lines
+        .iter()
+        .filter(|l| !l.text.is_empty())
+        .filter_map(|l| l.time.map(|t| (t, l.text.clone())))
+        .min_by(|a, b| (a.0 - lyric_t).abs().total_cmp(&(b.0 - lyric_t).abs()));
+    match best {
+        Some((t, text)) if (t - lyric_t).abs() <= 15.0 => {
+            set_offset(s, t - pos);
+            let short: String = text.chars().take(40).collect();
+            let more = if text.chars().count() > 40 { "…" } else { "" };
+            format!("“{short}{more}” now starts here")
+        }
+        _ => "No lyric line near here: play to where a line starts".into(),
+    }
 }
 
 /// Arrow keys on the guide vocal: 1% steps up to 10%, 5% steps above.

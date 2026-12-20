@@ -25,6 +25,8 @@ The library shows *Downloading NN%*, then *Timing the lyrics…*, then *Karaoke 
 
 **Pitch lane and scoring.** A karaoke track has no singer to take the melody from, so the app takes it from the original recording instead: its vocals (your library's Demucs stems if you have the song, otherwise Demucs runs on the original, ~5 minutes in the background), whose melody is then moved onto the karaoke track with the same alignment that timed the lyrics. The library shows *Finding the melody NN%*; opening the song to sing puts it first in line. Once it's there, the pitch lane and pitch scoring work as for any song (it's also used by the Linux app). Until then, or if no original can be found, the lane shows only your own voice and the score is Coverage 65% (singing through each line) and Timing 35% (with Whisper: Words 50%, Coverage 30%, Timing 20%). Whisper can't time these lyrics (it listens for the singer), so **Sync to recording** is hidden; use tap sync and the offset if a line is off.
 
+**A track that starts late.** Some karaoke videos have a few seconds of silence or a title card before the music. In the sing view, move all the lyrics with **«** / **»** (1 s) and **‹** / **›** (0.1 s), type the offset in the box (below 0 shows the lyrics later), or play to where a line should begin and press **Line starts now** (**N**): the nearest line is moved to that moment and every other line with it. The offset is saved per song.
+
 Install yt-dlp with `scripts/install-ytdlp.sh` (Homebrew or pacman; YouTube needs a recent yt-dlp, so update it if searches start failing). Adding your own audio files still works: **Or add an audio file**, or drop files on the library. The Linux app plays and scores karaoke tracks added in the web app (they share the library); finding them from the Linux app itself is still to do.
 
 Downloading from YouTube is for your personal use; YouTube's terms don't allow it in general, so it's on you to use it within the rules where you live.
@@ -118,7 +120,7 @@ Songs and lyrics are not bundled. Use your own copy of the track.
 1. Name the file `Michael Jackson - Break of Dawn.mp3` and drop it on the library, or use **Add songs**. Title and artist fill themselves in from the filename.
 2. If Demucs is installed, the song shows *Separating NN%* and then *Studio stems* (about 1–5 minutes on a CPU). Until then the voice is only reduced in the browser and some of it can still be heard.
 3. Click **Lyrics**. Because the song has no lyrics yet, *Find lyrics online* opens already searching for "Michael Jackson Break of Dawn". Pick a result marked **timed** whose length matches your file. The album version is about 5:30, and results are sorted with the closest match first. Click **Use**, then **Save**.
-4. Click **Sing**. Press **F** for full screen on the TV. If the lyrics run a little ahead of or behind the singer, nudge them with **[** / **]**. The offset is saved per song.
+4. Click **Sing**. Press **F** for full screen on the TV. If the lyrics run a little ahead of or behind the singer, nudge them with **[** / **]** (0.1 s) or **{** / **}** (1 s), type the offset, or press **N** (*Line starts now*) when a line should begin. The offset is saved per song.
 
 If no timed version matches your file, paste plain lyrics instead. In the editor, press **Space** to play and **Enter** at the start of each line to time it. **Backspace** undoes the last tap.
 
@@ -168,7 +170,9 @@ Environment knobs: `KARAOKE_DEMUCS` (path to the binary), `KARAOKE_DEMUCS_MODEL`
 | Space | Play / pause |
 | ← / → | Back / forward 5 s |
 | ↑ / ↓ | Guide vocal louder / quieter |
-| [ / ] | Lyrics earlier / later |
+| [ / ] | Lyrics 0.1 s earlier / later |
+| { / } | Lyrics 1 s earlier / later |
+| N | The nearest lyric line starts now (moves all the lyrics) |
 | F | Full screen |
 | Esc | Back to the library |
 

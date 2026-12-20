@@ -68,11 +68,15 @@ export class SingView {
             <input class="music" type="range" min="0" max="1.5" step="0.01">
             <output class="music-out"></output>
           </label>
-          <div class="offset" title="Move the lyrics if they run ahead of or behind the singer">
+          <div class="offset" title="Move all the lyrics if they run ahead of or behind the music">
             <span>Lyrics</span>
-            <button class="btn ghost off-earlier" title="Show lyrics earlier ( [ )">earlier</button>
-            <output class="off-out">0.0s</output>
-            <button class="btn ghost off-later" title="Show lyrics later ( ] )">later</button>
+            <button class="btn ghost off-earlier1" title="Show lyrics 1 second earlier ( { )">«</button>
+            <button class="btn ghost off-earlier" title="Show lyrics 0.1 s earlier ( [ )">‹</button>
+            <input class="off-in" type="number" step="0.1" min="-30" max="30" inputmode="decimal"
+              title="Lyrics offset in seconds: below 0 shows them later (for a track that starts late), above 0 earlier" aria-label="Lyrics offset in seconds">
+            <button class="btn ghost off-later" title="Show lyrics 0.1 s later ( ] )">›</button>
+            <button class="btn ghost off-later1" title="Show lyrics 1 second later ( } )">»</button>
+            <button class="btn ghost off-now" title="Press when a line should start: moves all the lyrics so the nearest line starts now ( N )">Line starts now</button>
           </div>
           <button class="btn ghost mic-btn" aria-expanded="false">Mic &amp; score</button>
           <button class="btn icon fs" title="Full screen (F)" aria-label="Full screen">⛶</button>
@@ -146,6 +150,16 @@ export class SingView {
 
     $('.off-earlier').onclick = () => this.nudgeOffset(0.1);
     $('.off-later').onclick = () => this.nudgeOffset(-0.1);
+    $('.off-earlier1').onclick = () => this.nudgeOffset(1);
+    $('.off-later1').onclick = () => this.nudgeOffset(-1);
+    $('.off-now').onclick = () => this.lineStartsNow();
+    const offIn = $('.off-in');
+    offIn.addEventListener('change', () => {
+      const v = Number(offIn.value);
+      if (Number.isFinite(v) && offIn.value.trim() !== '') this.setOffset(v);
+      else this.paintOffset();
+    });
+    offIn.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === 'Escape') offIn.blur(); });
 
     // Mic & score panel
     $('.mic-btn').onclick = () => this.toggleMicPanel();
@@ -784,16 +798,46 @@ export class SingView {
   }
 
   nudgeOffset(d) {
+    this.setOffset((this.song.offset || 0) + d);
+  }
+
+  /** Move all the lyrics: positive shows them earlier, negative later (a track that starts late). */
+  setOffset(v) {
+    if (!this.song) return;
     this.offsetDirty = true;
-    this.song.offset = Math.round(((this.song.offset || 0) + d) * 10) / 10;
+    this.song.offset = Math.round(Math.max(-30, Math.min(30, v)) * 10) / 10;
     this.paintOffset();
     clearTimeout(this.saveTimer);
     this.saveTimer = setTimeout(() => this.flushOffset(), 800);
   }
 
+  /**
+   * "This line starts now": shift every lyric so the line nearest the current lyric time (within
+   * 15 s) starts at this moment of the track. Handy for a karaoke video with a long silent lead-in.
+   */
+  lineStartsNow() {
+    if (!this.parsed?.synced) { toast('These lyrics have no timing to move'); return; }
+    const t = this.engine.currentTime;
+    const lyricT = t + (this.song.offset || 0);
+    let best = null;
+    for (const l of this.parsed.lines) {
+      if (!l.text || l.time == null) continue;
+      if (best == null || Math.abs(l.time - lyricT) < Math.abs(best.time - lyricT)) best = l;
+    }
+    if (!best || Math.abs(best.time - lyricT) > 15) { toast('No lyric line near here: play to where a line starts'); return; }
+    this.setOffset(best.time - t);
+    toast(`“${best.text.length > 40 ? best.text.slice(0, 40) + '…' : best.text}” now starts here`);
+  }
+
   flushOffset() {
     clearTimeout(this.saveTimer);
-    if (this.melody && !this.engine.playing) this.resetScore(); // move the lane with the lyrics
+    // Move the lane and the scored lines with the lyrics. While playing, only before the first
+    // sung line, so a score already under way is not thrown away.
+    const firstLyric = this.parsed?.lines.find((l) => l.text && l.time != null)?.time;
+    const firstNew = firstLyric == null ? Infinity : firstLyric - (this.song.offset || 0);
+    const firstOld = this.laneLines?.[0]?.start ?? Infinity;
+    const early = this.engine.currentTime < Math.min(firstNew, firstOld) - 0.5;
+    if (this.melody && (!this.engine.playing || early)) this.resetScore();
     // Only when changed here, so an offset reset by a background sync is not undone.
     if (this.song && this.offsetDirty) api.update(this.song.id, { offset: this.song.offset || 0 }).catch(() => {});
     this.offsetDirty = false;
@@ -801,7 +845,9 @@ export class SingView {
 
   paintOffset() {
     const o = this.song?.offset || 0;
-    this.$('.off-out').textContent = `${o > 0 ? '+' : ''}${o.toFixed(1)}s`;
+    const input = this.$('.off-in');
+    if (document.activeElement !== input) input.value = o.toFixed(1);
+    input.classList.toggle('moved', o !== 0);
   }
 
   async toggleMicPanel() {
@@ -888,7 +934,7 @@ export class SingView {
   }
 
   key(e) {
-    if (e.target.closest('input[type="text"], input[type="search"], textarea, select')) return;
+    if (e.target.closest('input[type="text"], input[type="search"], input[type="number"], textarea, select')) return;
     const k = e.key;
     if (k === ' ' || k === 'k') { e.preventDefault(); this.engine.toggle(); }
     else if (k === 'ArrowLeft') { e.preventDefault(); this.engine.seek(this.engine.currentTime - 5); }
@@ -897,6 +943,9 @@ export class SingView {
     else if (k === 'ArrowDown') { e.preventDefault(); this.stepVocal(-1); }
     else if (k === '[') this.nudgeOffset(0.1);
     else if (k === ']') this.nudgeOffset(-0.1);
+    else if (k === '{') this.nudgeOffset(1);
+    else if (k === '}') this.nudgeOffset(-1);
+    else if (k === 'n' || k === 'N') this.lineStartsNow();
     else if (k === 'f' || k === 'F') toggleFullscreen();
     else if (k === 'Home') { this.engine.seek(0); this.resetScore(); }
     else if (k === 'Escape' && !this.$('.score-card').hidden) this.hideScoreCard();
