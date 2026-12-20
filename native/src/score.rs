@@ -4,11 +4,17 @@
 //!   Timing   20%  phrase starts close to the original = full credit, fading to none later.
 //!   How close is "close" depends on the difficulty level (LEVELS).
 //!   Coverage 15%  share of the sung part where you were singing at all.
+//! Karaoke tracks have no lead vocal to take a melody from: they are scored without pitch
+//! (`Scorer::pitchless`), on Coverage 65% and Timing 35%.
 //! Only parts of the song you played through are scored; pauses never count.
 
 const W_PITCH: f64 = 0.65;
 const W_TIMING: f64 = 0.2;
 const W_COVER: f64 = 0.15;
+const NO_PITCH: [f64; 3] = [0.0, 0.35, 0.65];
+/// Singing this share of a lyric line counts as covering it all, when the reference is whole
+/// lines rather than a melody (breaths and gaps inside lines).
+const LINE_SINGING: f64 = 0.7;
 const ONSET_GAP: usize = 8;
 const ONSET_WINDOW: i64 = 20;
 
@@ -95,7 +101,10 @@ pub struct Event {
 pub struct ScoreResult {
     pub score: u32,
     pub grade: &'static str,
-    pub pitch: f64,
+    /// None when scored without pitch (karaoke tracks).
+    pub pitch: Option<f64>,
+    /// Weights of pitch, timing and coverage.
+    pub weights: [f64; 3],
     pub timing: f64,
     pub coverage: f64,
     pub frames: usize,
@@ -122,6 +131,7 @@ pub struct Scorer {
     easy: bool,
     pub level: &'static Level,
     pub key_shift: f32,
+    pitched: bool,
     streak: u32,
     best_streak: u32,
     results: Vec<LineResult>,
@@ -146,10 +156,26 @@ impl Scorer {
             easy,
             level,
             key_shift: 0.0,
+            pitched: true,
             streak: 0,
             best_streak: 0,
             results: Vec::new(),
         }
+    }
+
+    /// Scoring without a melody: the reference is "singing" during every lyric line.
+    pub fn pitchless(lines: Vec<LineWindow>, duration: f64, level: &'static Level) -> Self {
+        let hop = 0.02;
+        let mut reference = vec![0.0f32; (duration / hop).ceil() as usize + 1];
+        let n = reference.len();
+        for l in &lines {
+            let a = ((l.start / hop).floor().max(0.0) as usize).min(n);
+            let b = ((l.end / hop).ceil().max(0.0) as usize).min(n);
+            reference[a..b.max(a)].iter_mut().for_each(|v| *v = 1.0);
+        }
+        let mut s = Self::new(reference, hop, lines, level);
+        s.pitched = false;
+        s
     }
 
     pub fn len(&self) -> usize {
@@ -163,7 +189,7 @@ impl Scorer {
         }
         let i = i as usize;
         self.sung[i] = midi.unwrap_or(0.0);
-        if let Some(m) = midi {
+        if let Some(m) = midi.filter(|_| self.pitched) {
             if self.reference[i] > 0.0 {
                 let mut d = (m - self.reference[i]) % 12.0;
                 if d > 6.0 {
@@ -232,20 +258,21 @@ impl Scorer {
     fn rate(&self, start: f64, end: f64) -> Option<(f64, usize)> {
         let a = (start / self.hop).floor().max(0.0) as usize;
         let b = ((end / self.hop).ceil().max(0.0) as usize).min(self.len());
-        let (mut count, mut credit) = (0usize, 0.0);
+        let (mut count, mut credit, mut sung) = (0usize, 0.0, 0usize);
         for i in a..b {
             if self.reference[i] <= 0.0 || !self.heard[i] {
                 continue;
             }
             count += 1;
             if self.sung[i] > 0.0 {
+                sung += 1;
                 credit += pitch_credit(self.sung[i], self.reference[i], self.key_shift, self.level);
             }
         }
         if count < 10 {
             return None;
         }
-        let acc = credit / count as f64;
+        let acc = if self.pitched { credit / count as f64 } else { (sung as f64 / count as f64 / LINE_SINGING).min(1.0) };
         let rating = if acc >= 0.85 { 3 } else if acc >= 0.65 { 2 } else if acc >= 0.4 { 1 } else { 0 };
         Some((acc, rating))
     }
@@ -263,16 +290,21 @@ impl Scorer {
             }
         }
         let pitch = if frames > 0 { credit / frames as f64 } else { 0.0 };
-        let coverage = if frames > 0 { sung as f64 / frames as f64 } else { 0.0 };
+        let mut coverage = if frames > 0 { sung as f64 / frames as f64 } else { 0.0 };
+        if !self.pitched {
+            coverage = (coverage / LINE_SINGING).min(1.0);
+        }
         let done: Vec<&Onset> = self.onsets.iter().filter(|o| o.done).collect();
         let timing = if done.is_empty() { coverage } else { done.iter().map(|o| o.credit).sum::<f64>() / done.len() as f64 };
-        let score = (100.0 * (W_PITCH * pitch + W_TIMING * timing + W_COVER * coverage)).round() as u32;
+        let weights = if self.pitched { [W_PITCH, W_TIMING, W_COVER] } else { NO_PITCH };
+        let score = (100.0 * (weights[0] * pitch + weights[1] * timing + weights[2] * coverage)).round() as u32;
         let mut lines = self.results.clone();
         lines.sort_by(|a, b| b.accuracy.partial_cmp(&a.accuracy).unwrap());
         ScoreResult {
             score,
             grade: grade(score),
-            pitch,
+            pitch: self.pitched.then_some(pitch),
+            weights,
             timing,
             coverage,
             frames,
@@ -348,5 +380,26 @@ mod tests {
         assert_eq!(pitch_credit(60.8, 60.0, 0.0, level("expert")), 0.0);
         assert_eq!(level("nonsense").key, "medium");
         assert_eq!(grade(79), "B");
+    }
+
+    #[test]
+    fn pitchless_scores_singing_the_lines() {
+        let lines = vec![LineWindow { start: 1.0, end: 3.0, lyric: 0 }, LineWindow { start: 4.0, end: 6.0, lyric: 1 }];
+        let mut s = Scorer::pitchless(lines.clone(), 8.0, level("medium"));
+        let mut t = 0.0;
+        while t < 8.0 {
+            let singing = lines.iter().any(|l| t >= l.start && t < l.start + (l.end - l.start) * 0.8);
+            s.push(t, singing.then_some(40.0 + (t * 7.0) as f32 % 30.0)); // any pitch
+            t += 0.02;
+        }
+        let mut t = 0.0;
+        while t < 8.5 {
+            s.advance(t, t + 0.1);
+            t += 0.1;
+        }
+        let r = s.result();
+        assert!(r.pitch.is_none());
+        assert_eq!(r.weights, [0.0, 0.35, 0.65]);
+        assert!(r.score >= 95, "score {}", r.score);
     }
 }

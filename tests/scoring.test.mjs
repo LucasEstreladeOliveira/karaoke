@@ -155,3 +155,34 @@ test('melody outside the lyric lines is ignored', async () => {
   assert.equal(gated[400], 0);          // 8 s: after it
   assert.deepEqual(gateMelody(f0, 0.02, []), f0); // no synced lyrics: keep everything
 });
+
+test('words sung are matched to the lyric line, forgiving accents and near misses', async () => {
+  const { wordCredit } = await import('../web/js/words.js');
+  const line = 'Capim do vale, vara de goiabeira';
+  assert.equal(wordCredit(line, ' Capim do vale vara de goiabera').credit, 1);
+  assert.equal(wordCredit('Mãe d\'Água, sai um pouquinho', 'mae dagua sai um pouquinho').matched >= 4, true);
+  const half = wordCredit(line, 'vale de');
+  assert.ok(half.credit > 0.3 && half.credit < 0.6, `partial: ${half.credit}`);
+  assert.equal(wordCredit(line, 'Obrigado por assistir').credit, 0);
+  assert.equal(wordCredit(line, '').credit, 0);
+});
+
+test('the words part joins the score once enough lines were checked', async () => {
+  const { Scorer, WEIGHTS_WITH_WORDS } = await import('../web/js/score.js');
+  const hop = 0.02, n = 1000;
+  const ref = new Float32Array(n).fill(60);
+  const lines = [0, 1, 2, 3, 4].map((k) => ({ start: k * 4, end: k * 4 + 3.5 }));
+  const s = new Scorer(ref, hop, lines, { level: 'medium' });
+  for (let i = 0; i < n; i++) s.push(i * hop, 60);
+  s.advance(0, 0.5);
+  for (let t = 0.5; t < n * hop; t += 0.5) s.advance(t - 0.5, t);
+  assert.equal(s.result().words, null);
+  assert.equal(s.result().score, 100);
+  s.setWords(0, 1); s.setWords(1, 0);
+  assert.equal(s.result().words, null, 'two of five lines is not enough');
+  s.setWords(2, 0.5);
+  const r = s.result();
+  assert.equal(r.words, 0.5);
+  assert.deepEqual(r.weights, WEIGHTS_WITH_WORDS);
+  assert.equal(r.score, Math.round(100 * (0.5 + 0.15 + 0.15 + 0.2 * 0.5)));
+});

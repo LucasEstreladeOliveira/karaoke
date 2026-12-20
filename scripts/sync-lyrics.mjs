@@ -36,6 +36,7 @@ Options:
   --snap           also snap Whisper's line starts onto vocal onsets in the waveform
   --vocals FILE    a separated vocal track for the song (with --audio)
   --report FILE    also write what was done as JSON
+  --progress       print "· @progress 0.42" lines (for the app)
   --keep-temp      keep the temporary audio files
   -h, --help       this help
 
@@ -59,6 +60,7 @@ function parseArgs(argv) {
     else if (a === '--no-prompt') o.prompt = false;
     else if (a === '--keep-temp') o.keepTemp = true;
     else if (a === '--snap') o.snap = true;
+    else if (a === '--progress') o.progress = true;
     else if (a === '--lang') o.lang = next();
     else if (a === '--model') o.model = next();
     else if (a === '--listen') o.listen = next();
@@ -149,10 +151,23 @@ async function main() {
     if (o.lang !== 'auto') log(`Language: ${o.lang} (from the lyrics)`);
   }
 
+  // One overall progress figure: decoding, finding the voice, then Whisper (by far the longest).
+  let lastShown = -1;
+  const progress = (p) => {
+    if (!o.progress) return;
+    const pct = Math.round(Math.max(0, Math.min(1, p)) * 100);
+    // writeSync: the separation step blocks the event loop, and piped stderr is async on macOS.
+    if (pct !== lastShown) { lastShown = pct; fs.writeSync(2, `· @progress ${(pct / 100).toFixed(2)}\n`); }
+  };
+  const PHASE = { decode: [0, 0.03], voice: [0.03, 0.15], listen: [0.15, 0.97] };
+  const within = ([a, b]) => (x) => progress(a + (b - a) * x);
+
   const tmp = tmpDir();
   try {
     log('Decoding audio…');
-    const audio = loadSong(audioFile, vocalsFile, tmp, log);
+    progress(0);
+    const audio = loadSong(audioFile, vocalsFile, tmp, log, within(PHASE.voice));
+    progress(PHASE.voice[1]);
     log(`Vocals: ${audio.vocalSource === 'demucs' ? 'Demucs stem' : 'separated from the mix'} · ${audio.duration.toFixed(0)} s`);
     const vs = voiceShare(audio.vocals, audio.mix, audio.rate);
 
@@ -162,7 +177,8 @@ async function main() {
       const listen = o.listen || (audio.vocalSource === 'demucs' ? 'vocals' : 'mix');
       const wav = path.join(tmp, 'listen.wav');
       writeWav(wav, resample(listen === 'vocals' ? audio.vocals : audio.mix, audio.rate, 16000), 16000);
-      const heard = transcribe(wav, { ...w, lang: o.lang, prompt: o.prompt ? promptFrom(lines) : '', log });
+      const heard = await transcribe(wav, { ...w, lang: o.lang, prompt: o.prompt ? promptFrom(lines) : '', log, onProgress: within(PHASE.listen) });
+      progress(PHASE.listen[1]);
       const precise = heard.filter((h) => h.dtw).length;
       log(`Whisper heard ${heard.length} words${precise ? ` (${precise} with precise DTW timing)` : ''}`);
       result = { precise: precise > heard.length / 2 };
@@ -197,6 +213,7 @@ async function main() {
       log(`Previous lyrics kept in ${path.basename(backup)}`);
     }
     fs.writeFileSync(outFile, text);
+    progress(1);
     if (o.report) fs.writeFileSync(o.report, JSON.stringify({ method, lang: o.lang, stats: result.stats || null }));
     if (song && song.meta.offset) {
       // The new timestamps already match the recording.

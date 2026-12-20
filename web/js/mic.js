@@ -18,7 +18,7 @@ export const SETUPS = {
 
 const DEFAULTS = {
   setup: 'computer', deviceId: '', enabled: false, monitor: false,
-  volume: 0.9, reverb: 0.25, scoring: true, level: 'medium', delayMs: 0, lane: true,
+  volume: 0.9, reverb: 0.25, scoring: true, level: 'medium', delayMs: 0, lane: true, words: true,
 };
 
 export class Mic {
@@ -30,6 +30,7 @@ export class Mic {
     this.analyser.fftSize = 4096;
     this.buf = new Float32Array(this.analyser.fftSize);
     this.input = ctx.createGain();
+    this.tap = ctx.createGain(); // the raw mic, for recording sung lines (word check)
     this.dry = ctx.createGain();
     this.wet = ctx.createGain();
     this.reverb = ctx.createConvolver();
@@ -66,6 +67,7 @@ export class Mic {
     });
     this.source = this.ctx.createMediaStreamSource(this.stream);
     this.source.connect(this.analyser);
+    this.source.connect(this.tap);
     this.source.connect(this.input);
     this.settings.enabled = true;
     this.settings.deviceId = deviceId || '';
@@ -116,6 +118,12 @@ export class Mic {
     const inLat = track?.getSettings?.().latency || 0.01;
     const window = NEEDED / 2 / RATE;
     return inLat + window + this.settings.delayMs / 1000;
+  }
+
+  /** How long after being sung a mic sample reaches the audio graph, in seconds. */
+  get inputDelay() {
+    const track = this.stream?.getAudioTracks()[0];
+    return (track?.getSettings?.().latency || 0.01) + this.settings.delayMs / 1000;
   }
 
   /** Delay of the monitored voice through the speakers, in milliseconds. */

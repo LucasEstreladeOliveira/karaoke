@@ -79,6 +79,22 @@ impl KaraokeApp {
 
     /// Load melody.json, or extract the melody once in the background.
     pub fn prepare_melody(&mut self, s: &mut SingState) {
+        // A karaoke track has no singer: its melody comes from the original recording, found by the
+        // web server (melody.json). Without it, score without pitch.
+        if s.song.is_karaoke() {
+            let file = self.lib.dir(&s.song.id).join("melody.json");
+            if let Some(m) = std::fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str::<Melody>(&t).ok()) {
+                self.use_melody(s, m);
+                return;
+            }
+            self.reset_score(s);
+            s.melody_note = if s.scorer.is_some() {
+                "Karaoke track without its melody yet (the web app finds it), so the score is your timing and singing every line.".into()
+            } else {
+                "Karaoke track: scoring needs synced lyrics.".into()
+            };
+            return;
+        }
         let file = self.lib.dir(&s.song.id).join("melody.json");
         let want_stems = self.engine.mode() == Some(Mode::Stems);
         if let Some(m) = std::fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str::<Melody>(&t).ok()) {
@@ -128,7 +144,10 @@ impl KaraokeApp {
         s.last_song_t = None;
         s.scorer = None;
         s.notes.clear();
-        let Some(m) = s.melody.as_ref() else { return };
+        let pitchless = s.song.is_karaoke() && s.melody.is_none();
+        if s.melody.is_none() && !pitchless {
+            return;
+        }
         let off = s.song.offset;
         let lines: Vec<LineWindow> = if s.lyrics.synced {
             s.lyrics
@@ -145,6 +164,13 @@ impl KaraokeApp {
         } else {
             Vec::new()
         };
+        if pitchless {
+            if !lines.is_empty() {
+                s.scorer = Some(Scorer::pitchless(lines, self.engine.duration(), level(&self.settings.level)));
+            }
+            return;
+        }
+        let Some(m) = s.melody.as_ref() else { return };
         let windows: Vec<(f64, f64)> = lines.iter().map(|l| (l.start, l.end)).collect();
         let reference = pitch::gate_melody(&m.f0, m.hop, &windows);
         let hop = m.hop;
@@ -235,7 +261,7 @@ impl KaraokeApp {
 
     /// Pitch lane across the top of the stage. Returns the area left for the lyrics.
     pub fn paint_lane(&self, p: &egui::Painter, rect: Rect, s: &SingState, now: f64) -> Rect {
-        if !(self.scoring_active(s) && self.settings.lane) {
+        if !(self.scoring_active(s) && self.settings.lane) || s.notes.is_empty() {
             return rect;
         }
         let t = &self.t;
@@ -261,7 +287,8 @@ impl KaraokeApp {
                 let (xa, xb) = (x(start), x(end));
                 let words = p.with_clip_rect(Rect::from_min_max(pos2(xa, lane.top()), pos2(xb, lane.bottom())).intersect(lane));
                 let c = if start <= now && now < end { 0.75 } else { 0.35 };
-                words.text(pos2(xa + 3.0, lane.bottom() - 4.0), Align2::LEFT_BOTTOM, &l.text, egui::FontId::proportional(12.0), Color32::WHITE.gamma_multiply(c));
+                let shown = s.shown.lines.get(i).map_or(l.text.as_str(), |x| x.text.as_str());
+                words.text(pos2(xa + 3.0, lane.bottom() - 4.0), Align2::LEFT_BOTTOM, shown, egui::FontId::proportional(12.0), Color32::WHITE.gamma_multiply(c));
             }
         }
         // Reference notes; their thickness shows how close you must sing on this difficulty.
@@ -356,7 +383,7 @@ impl KaraokeApp {
         let r_level = s.scorer.as_ref().map_or("", |sc| sc.level.name);
         let mut action = None;
         let lyric = |l: &Option<crate::score::LineResult>| {
-            l.as_ref().and_then(|x| s.lyrics.lines.get(x.lyric)).map(|l| l.text.clone()).unwrap_or_default()
+            l.as_ref().and_then(|x| s.shown.lines.get(x.lyric)).map(|l| l.text.clone()).unwrap_or_default()
         };
         let (best_line, worst_line) = (lyric(&r.best_line), lyric(&r.worst_line));
         let fade = (el / 0.6).min(1.0);
@@ -425,7 +452,14 @@ impl KaraokeApp {
                             });
                         });
                         ui.add_space(10.0);
-                        for (i, (label, w, v)) in [("Pitch", "65%", r.pitch), ("Timing", "20%", r.timing), ("Coverage", "15%", r.coverage)].into_iter().enumerate() {
+                        let pct = |w: f64| format!("{:.0}%", w * 100.0);
+                        let mut bars = Vec::new();
+                        if let Some(p) = r.pitch {
+                            bars.push(("Pitch", pct(r.weights[0]), p));
+                        }
+                        bars.push(("Timing", pct(r.weights[1]), r.timing));
+                        bars.push(("Coverage", pct(r.weights[2]), r.coverage));
+                        for (i, (label, w, v)) in bars.into_iter().enumerate() {
                             let start = BARS_AT + i as f32 * (BAR + GAP);
                             let k = if done { 1.0 } else { ((el - start) / BAR).clamp(0.0, 1.0) };
                             let shown = v as f32 * (1.0 - (1.0 - k).powi(3));

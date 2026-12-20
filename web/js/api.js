@@ -19,8 +19,20 @@ export const api = {
     method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(m),
   }).then(json),
   sync: (id) => fetch(`/api/songs/${id}/sync`, { method: 'POST' }).then(json),
-  separate: (id) => fetch(`/api/songs/${id}/separate`, { method: 'POST' }).then(json),
+  hear: (id, wav) => fetch(`/api/songs/${id}/hear`, { method: 'POST', headers: { 'Content-Type': 'audio/wav' }, body: wav }).then(json),
+  warmWords: () => fetch('/api/words/warm', { method: 'POST' }).then(json),
+  findSong: (q) => fetch(`/api/find?${new URLSearchParams({ q })}`).then(json),
+  findVideos: (song) => fetch(`/api/find/videos?${new URLSearchParams({ title: song.title, artist: song.artist || '', duration: song.duration || '' })}`).then(json),
+  addKaraoke: (body) => fetch('/api/songs/karaoke', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }).then(json),
+  refetch: (id) => fetch(`/api/songs/${id}/fetch`, { method: 'POST' }).then(json),
+  separate: (id, first = false) => fetch(`/api/songs/${id}/separate${first ? '?first=1' : ''}`, { method: 'POST' }).then(json),
   searchLyrics: (params) => fetch(`/api/lyrics/search?${new URLSearchParams(params)}`).then(json),
+  party: () => fetch('/api/party').then(json),
+  setParty: (on) => fetch('/api/party', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ on }) }).then(json),
+  queueAdd: (songId, name) => fetch('/api/queue', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ songId, name }) }).then(json),
+  queueRemove: (item) => fetch(`/api/queue/${item}`, { method: 'DELETE' }).then(json),
+  queueMove: (item, index) => fetch(`/api/queue/${item}/move`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ index }) }).then(json),
+  queueStart: (item) => fetch(`/api/queue/${item}/start`, { method: 'POST' }).then(json),
 
   /** Upload one audio file with progress (fetch has no upload progress, so XHR). */
   upload(file, onProgress) {
@@ -42,6 +54,28 @@ export const api = {
 
 export function esc(s) {
   return String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+/**
+ * A background lyric sync's progress for display: { pct, left } or null when not running.
+ * Whisper reports progress in steps of ~30 s of audio, so the figure moves on between reports at
+ * the pace of the current step, and the time left comes from that pace too.
+ */
+export function syncProgress(sync, now = Date.now()) {
+  if (sync?.state !== 'running') return null;
+  const p = Number(sync.progress) || 0;
+  const at = Date.parse(sync.progressAt) || now;
+  const paceAt = Date.parse(sync.paceAt) || Date.parse(sync.stageAt) || Date.parse(sync.startedAt) || now;
+  const from = Number(sync.paceFrom ?? sync.stageFrom) || 0;
+  const rate = p - from > 0.01 && at > paceAt ? (p - from) / (at - paceAt) : 0; // per ms
+  const shown = rate ? Math.min(p + rate * (now - at), p + 0.08, 0.99) : p;
+  let left = '';
+  // Only once Whisper (the long step, from 15%) is under way: the early steps are much faster.
+  if (rate && shown >= 0.2 && shown < 0.99) {
+    const secs = (1 - shown) / rate / 1000;
+    left = secs < 45 ? 'less than a minute left' : `about ${Math.round(secs / 60)} min left`;
+  }
+  return { pct: Math.floor(shown * 100), left };
 }
 
 export function fmtTime(t) {
@@ -67,3 +101,15 @@ export const prefs = {
   },
   set(key, v) { localStorage.setItem(`karaoke.${key}`, JSON.stringify(v)); },
 };
+
+/** A short name for what a karaoke track's original-recording job is doing. */
+export function jobLabel(j) {
+  if (j.state === 'queued') return 'Waiting to time lyrics';
+  return {
+    'Finding the original recording': 'Getting the original',
+    'Matching it to the karaoke track': 'Matching the original',
+    'Separating the singer (Demucs)': 'Separating the singer',
+    'Timing the lyrics with Whisper': 'Timing lyrics (Whisper)',
+    'Reading the melody': 'Finding the melody',
+  }[j.stage] || 'Working on the original';
+}

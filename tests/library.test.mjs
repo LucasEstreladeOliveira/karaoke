@@ -41,3 +41,32 @@ test('only new or different lyrics start an automatic sync', () => {
   assert.ok(wantsAutoSync(a, 'I said hello to the morning sun\nAnd it said hello to me'), 'different song');
   assert.ok(!wantsAutoSync('', 'la la'), 'too short to sync');
 });
+
+test('tags are read from ID3v2.3, including UTF-16 text and the cover picture', async () => {
+  const { readTags } = await import('../server/tags.mjs');
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const frame = (id, data) => { const h = Buffer.alloc(10); h.write(id, 0, 'latin1'); h.writeUInt32BE(data.length, 4); return Buffer.concat([h, data]); };
+  const text = (s) => Buffer.concat([Buffer.from([1, 0xff, 0xfe]), Buffer.from(s, 'utf16le')]);
+  const jpeg = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(300, 7)]);
+  const apic = Buffer.concat([Buffer.from([0]), Buffer.from('image/jpeg\0', 'latin1'), Buffer.from([3]), Buffer.from('Cover\0', 'latin1'), jpeg]);
+  const body = Buffer.concat([frame('TIT2', text('Lilás')), frame('TPE1', text('Djavan')), frame('TALB', Buffer.from('\0Lilás', 'latin1')),
+    frame('TYER', Buffer.from('\x001984', 'latin1')), frame('TCON', Buffer.from('\x00(13)', 'latin1')), frame('TRCK', Buffer.from('\x0003/10', 'latin1')),
+    frame('APIC', apic), Buffer.alloc(64)]);
+  const size = Buffer.from([(body.length >> 21) & 0x7f, (body.length >> 14) & 0x7f, (body.length >> 7) & 0x7f, body.length & 0x7f]);
+  const file = path.join(os.tmpdir(), `tags-${process.pid}.mp3`);
+  fs.writeFileSync(file, Buffer.concat([Buffer.from('ID3\x03\x00\x00', 'latin1'), size, body, Buffer.alloc(500)]));
+  try {
+    const t = readTags(file);
+    assert.equal(t.title, 'Lilás');
+    assert.equal(t.artist, 'Djavan');
+    assert.equal(t.album, 'Lilás');
+    assert.equal(t.year, '1984');
+    assert.equal(t.track, '3');
+    assert.equal(t.genre, undefined, 'numeric genre codes are dropped');
+    assert.equal(t.cover.mime, 'image/jpeg');
+    assert.equal(t.cover.data.length, jpeg.length);
+  } finally { fs.rmSync(file); }
+  assert.deepEqual(readTags('/nonexistent.mp3'), {});
+});

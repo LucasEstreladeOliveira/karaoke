@@ -39,7 +39,7 @@ impl KaraokeApp {
             }
             LoadStatus::Idle => {
                 // Output was reopened at a new rate: reload.
-                self.engine.load(self.lib.original_path(&s.song), self.lib.stem_paths(&s.song));
+                self.engine.load(self.lib.original_path(&s.song), self.lib.stem_paths(&s.song), s.song.is_karaoke());
                 return;
             }
             LoadStatus::Ready => {}
@@ -122,6 +122,7 @@ impl KaraokeApp {
             return;
         }
         let pressed = |k: Key| ctx.input(|i| i.key_pressed(k));
+        let shift = ctx.input(|i| i.modifiers.shift);
         let mut any = true;
         if pressed(Key::Space) || pressed(Key::K) {
             self.engine.toggle();
@@ -130,15 +131,18 @@ impl KaraokeApp {
         } else if pressed(Key::ArrowRight) {
             self.engine.seek(self.engine.position() + 5.0);
         } else if pressed(Key::ArrowUp) {
-            self.engine.set_vocal(((self.engine.vocal() + 0.05) * 100.0).round() / 100.0);
+            self.engine.set_vocal(vocal_step(self.engine.vocal(), 1.0));
             self.save_settings();
         } else if pressed(Key::ArrowDown) {
-            self.engine.set_vocal(((self.engine.vocal() - 0.05) * 100.0).round() / 100.0);
+            self.engine.set_vocal(vocal_step(self.engine.vocal(), -1.0));
             self.save_settings();
-        } else if pressed(Key::OpenBracket) {
-            nudge(s, 0.1);
-        } else if pressed(Key::CloseBracket) {
-            nudge(s, -0.1);
+        } else if pressed(Key::OpenBracket) || pressed(Key::OpenCurlyBracket) {
+            nudge(s, if shift { 1.0 } else { 0.1 });
+        } else if pressed(Key::CloseBracket) || pressed(Key::CloseCurlyBracket) {
+            nudge(s, if shift { -1.0 } else { -0.1 });
+        } else if pressed(Key::N) {
+            let msg = line_starts_now(s, self.engine.position());
+            self.toast(msg);
         } else if pressed(Key::F) || pressed(Key::F11) {
             let fs = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!fs));
@@ -187,8 +191,23 @@ impl KaraokeApp {
                                 if ui.button("Edit lyrics").clicked() {
                                     self.nav = Some(Nav::Edit(s.song.id.clone()));
                                 }
+                                // Korean lyrics: romanized (the default) or Hangul.
+                                if s.lyrics.lines.iter().any(|l| crate::romanize::has_hangul(&l.text)) {
+                                    let hangul = self.settings.korean_hangul;
+                                    let (label, tip) = if hangul {
+                                        ("Romanized", "Show the Korean lyrics romanized (in Latin letters)")
+                                    } else {
+                                        ("Hangul", "Show the Korean lyrics in Hangul")
+                                    };
+                                    if ui.button(label).on_hover_text(tip).clicked() {
+                                        self.settings.korean_hangul = !hangul;
+                                        s.shown = crate::romanize::shown(&s.lyrics, !hangul);
+                                        self.save_settings();
+                                    }
+                                }
                                 match self.engine.mode() {
                                     Some(Mode::Stems) => self.tag(ui, "Studio stems", t.ok),
+                                    Some(Mode::Plain) => self.tag(ui, "Karaoke track", t.ok),
                                     _ => {
                                         ui.scope(|ui| self.tag(ui, "Basic vocal cut", t.warn)).response.on_hover_text(
                                             "The centre of the stereo mix is filtered out. Split the song with Demucs for a much cleaner result.",
@@ -252,14 +271,23 @@ impl KaraokeApp {
                             }
                             ui.add_space(12.0);
                             ui.spacing_mut().slider_width = 130.0;
-                            ui.label(RichText::new("Guide vocal").color(t.muted)).on_hover_text("↑ / ↓");
-                            let mut v = self.engine.vocal();
-                            if ui
-                                .add(egui::Slider::new(&mut v, 0.0..=1.0).custom_formatter(|x, _| format!("{:.0}%", x * 100.0)))
-                                .changed()
-                            {
-                                self.engine.set_vocal(v);
-                                self.save_settings();
+                            let karaoke = self.engine.mode() == Some(Mode::Plain); // no guide vocal to set
+                            if !karaoke {
+                                ui.label(RichText::new("Guide vocal").color(t.muted)).on_hover_text("↑ / ↓");
+                                let mut v = self.engine.vocal();
+                                if ui
+                                    .add(
+                                        // Logarithmic so the quiet end (1-10%) gets most of the travel.
+                                        egui::Slider::new(&mut v, 0.0..=1.0)
+                                            .logarithmic(true)
+                                            .smallest_positive(0.01)
+                                            .custom_formatter(|x, _| format!("{:.0}%", x * 100.0)),
+                                    )
+                                    .changed()
+                                {
+                                    self.engine.set_vocal(v);
+                                    self.save_settings();
+                                }
                             }
                             ui.add_space(12.0);
                             ui.label(RichText::new("Music").color(t.muted));
@@ -288,15 +316,39 @@ impl KaraokeApp {
                                     }
                                 }
                                 ui.add_space(12.0);
-                                if ui.button("later").on_hover_text("Show lyrics later ( ] )").clicked() {
+                                // Right to left: the visual order is « ‹ offset › » Line starts now.
+                                if ui
+                                    .button("Line starts now")
+                                    .on_hover_text("Press when a line should start: moves all the lyrics so the nearest line starts now ( N )")
+                                    .clicked()
+                                {
+                                    let msg = line_starts_now(s, self.engine.position());
+                                    self.toast(msg);
+                                }
+                                if ui.button("»").on_hover_text("Show lyrics 1 second later ( } )").clicked() {
+                                    nudge(s, -1.0);
+                                }
+                                if ui.button("›").on_hover_text("Show lyrics 0.1 s later ( ] )").clicked() {
                                     nudge(s, -0.1);
                                 }
-                                ui.label(RichText::new(format!("{:+.1}s", s.song.offset)).monospace());
-                                if ui.button("earlier").on_hover_text("Show lyrics earlier ( [ )").clicked() {
+                                let mut off = s.song.offset;
+                                let drag = ui
+                                    .add(egui::DragValue::new(&mut off).speed(0.05).range(-30.0..=30.0).fixed_decimals(1).suffix("s"))
+                                    .on_hover_text(
+                                        "Lyrics offset in seconds: below 0 shows them later (for a track that starts late), \
+                                         above 0 earlier. Drag or click to type.",
+                                    );
+                                if drag.changed() {
+                                    set_offset(s, off);
+                                }
+                                if ui.button("‹").on_hover_text("Show lyrics 0.1 s earlier ( [ )").clicked() {
                                     nudge(s, 0.1);
                                 }
+                                if ui.button("«").on_hover_text("Show lyrics 1 second earlier ( { )").clicked() {
+                                    nudge(s, 1.0);
+                                }
                                 ui.label(RichText::new("Lyrics").color(t.muted))
-                                    .on_hover_text("Move the lyrics if they run ahead of or behind the singer");
+                                    .on_hover_text("Move all the lyrics if they run ahead of or behind the music");
                             });
                         });
                     });
@@ -338,7 +390,7 @@ impl KaraokeApp {
     }
 
     fn paint_synced(&mut self, p: &egui::Painter, rect: Rect, s: &SingState, now: f64) {
-        let lines: &[Line] = &s.lyrics.lines;
+        let lines: &[Line] = &s.shown.lines;
         let t = &self.t;
         let w = rect.width();
         let base = (w * 0.054).clamp(30.0, 92.0);
@@ -435,7 +487,7 @@ impl KaraokeApp {
 
     fn paint_plain(&mut self, p: &egui::Painter, rect: Rect, s: &SingState, now: f64) {
         let t = &self.t;
-        let has_text = s.lyrics.lines.iter().any(|l| !l.text.is_empty());
+        let has_text = s.shown.lines.iter().any(|l| !l.text.is_empty());
         if !has_text {
             let c = rect.center();
             p.text(c - vec2(0.0, 40.0), Align2::CENTER_CENTER, &s.song.title, self.lyric_font(56.0), t.text);
@@ -445,7 +497,7 @@ impl KaraokeApp {
         }
         // Unsynced: scroll the whole sheet in step with the song.
         let size = (rect.width() * 0.032).clamp(22.0, 48.0);
-        let text: String = s.lyrics.lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n");
+        let text: String = s.shown.lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n");
         let g = self.layout(p, &text, size, t.text, rect.width() * 0.84);
         let dur = self.engine.duration().max(1.0);
         let frac = ((now - 8.0) / (dur - 20.0).max(1.0)).clamp(0.0, 1.0) as f32;
@@ -457,6 +509,44 @@ impl KaraokeApp {
 }
 
 fn nudge(s: &mut SingState, d: f64) {
-    s.song.offset = ((s.song.offset + d) * 10.0).round() / 10.0;
+    set_offset(s, s.song.offset + d);
+}
+
+/// Move all the lyrics: positive shows them earlier, negative later (a track that starts late).
+fn set_offset(s: &mut SingState, v: f64) {
+    s.song.offset = (v.clamp(-30.0, 30.0) * 10.0).round() / 10.0;
     s.offset_changed = Some(Instant::now());
+}
+
+/// "This line starts now": shift every lyric so the line nearest the current lyric time (within
+/// 15 s) starts at `pos` in the track. Returns a message for a toast.
+fn line_starts_now(s: &mut SingState, pos: f64) -> String {
+    if !s.lyrics.synced {
+        return "These lyrics have no timing to move".into();
+    }
+    let lyric_t = pos + s.song.offset;
+    let best = s
+        .lyrics
+        .lines
+        .iter()
+        .zip(s.shown.lines.iter())
+        .filter(|(l, _)| !l.text.is_empty())
+        .filter_map(|(l, shown)| l.time.map(|t| (t, shown.text.clone())))
+        .min_by(|a, b| (a.0 - lyric_t).abs().total_cmp(&(b.0 - lyric_t).abs()));
+    match best {
+        Some((t, text)) if (t - lyric_t).abs() <= 15.0 => {
+            set_offset(s, t - pos);
+            let short: String = text.chars().take(40).collect();
+            let more = if text.chars().count() > 40 { "…" } else { "" };
+            format!("“{short}{more}” now starts here")
+        }
+        _ => "No lyric line near here: play to where a line starts".into(),
+    }
+}
+
+/// Arrow keys on the guide vocal: 1% steps up to 10%, 5% steps above.
+fn vocal_step(v: f32, dir: f32) -> f32 {
+    let fine = if dir > 0.0 { v < 0.095 } else { v <= 0.105 };
+    let step = if fine { 0.01 } else { 0.05 };
+    ((v + dir * step) * 100.0).round() / 100.0
 }

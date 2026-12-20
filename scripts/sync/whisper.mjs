@@ -1,6 +1,6 @@
 // Speech recognition with whisper.cpp (whisper-cli): timed words for the lyric aligner.
 
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -37,6 +37,32 @@ export function findWhisper(modelArg) {
   return { bin, model };
 }
 
+/** Run a command, passing each stderr line to onLine as it comes. → { status, stderr } */
+function run(bin, args, onLine) {
+  return new Promise((resolve) => {
+    const p = spawn(bin, args, { stdio: ['ignore', 'ignore', 'pipe'] });
+    let stderr = '', partial = '';
+    p.stderr.on('data', (b) => {
+      const text = b.toString();
+      stderr = (stderr + text).slice(-20_000);
+      const lines = (partial + text).split(/\r?\n|\r/);
+      partial = lines.pop();
+      lines.forEach(onLine);
+    });
+    p.on('error', (e) => resolve({ status: -1, stderr: e.message, error: e }));
+    p.on('exit', (status) => resolve({ status, stderr }));
+  });
+}
+
+/** whisper.cpp's HTTP server (keeps the model loaded, for checking sung words live), or null. */
+export function findWhisperServer() {
+  if (process.env.KARAOKE_WHISPER_SERVER) return process.env.KARAOKE_WHISPER_SERVER;
+  const w = findWhisper();
+  if (w.error) return null;
+  const sibling = path.join(path.dirname(w.bin), 'whisper-server');
+  return (path.isAbsolute(w.bin) && fs.existsSync(sibling) ? sibling : null) || which('whisper-server');
+}
+
 /** The lyrics as a recognition hint: Whisper then expects these words and spellings. */
 export function promptFrom(lines, max = 600) {
   const seen = new Set(), parts = [];
@@ -55,9 +81,9 @@ export function promptFrom(lines, max = 600) {
  * Transcribe a 16 kHz mono WAV. Returns [{ text, start, end }] words in seconds.
  * lang: "auto" or a code like "pt"; prompt: optional hint text.
  */
-export function transcribe(wav16k, { bin, model, lang = 'auto', prompt = '', threads = Math.max(2, os.cpus().length - 1), log = () => {} }) {
+export async function transcribe(wav16k, { bin, model, lang = 'auto', prompt = '', threads = Math.max(2, os.cpus().length - 1), log = () => {}, onProgress = () => {} }) {
   const outBase = wav16k.replace(/\.wav$/, '');
-  const args = ['-m', model, '-f', wav16k, '-l', lang, '-t', String(threads), '-ml', '1', '-sow', '-ojf', '-of', outBase, '-np'];
+  const args = ['-m', model, '-f', wav16k, '-l', lang, '-t', String(threads), '-ml', '1', '-sow', '-ojf', '-of', outBase, '-np', '-pp'];
   if (prompt) args.push('--prompt', prompt);
   // Word times from Whisper's own timestamp tokens drift badly on music (seconds). DTW aligns every
   // token to the audio through the model's attention and is far more precise. It needs a preset
@@ -69,7 +95,11 @@ export function transcribe(wav16k, { bin, model, lang = 'auto', prompt = '', thr
   let res;
   for (const a of attempts) {
     log(`Running ${path.basename(bin)} with ${path.basename(model)}…`);
-    res = spawnSync(bin, a, { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+    onProgress(0);
+    res = await run(bin, a, (line) => {
+      const m = line.match(/progress\s*=\s*(\d+)\s*%/);
+      if (m) onProgress(Number(m[1]) / 100);
+    });
     if (res.status === 0 && fs.existsSync(`${outBase}.json`)) break;
   }
   if (res.status !== 0) throw new Error(`whisper failed: ${(res.stderr || res.error?.message || '').trim().split('\n').slice(-3).join(' ')}`);

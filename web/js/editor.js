@@ -1,6 +1,6 @@
 // Lyrics editor: paste or find lyrics, then tap along with the song to time each line.
 
-import { api, esc, fmtTime, toast } from './api.js';
+import { api, esc, fmtTime, toast, syncProgress, prefs, jobLabel } from './api.js';
 import { parseLrc, toLrc, formatStamp } from './lrc.js';
 
 const TAP_LEAD = 0.15; // people tap a little after a line starts; pull stamps back by this much
@@ -54,7 +54,7 @@ export class Editor {
             <label class="slider compact"><span>Vocal</span><input class="ed-vocal" type="range" min="0" max="1" step="0.01" value="1"></label>
             <button class="btn primary ed-tap">Tap line</button>
           </div>
-          <p class="ed-autonote" hidden></p>
+          <div class="ed-autonote" hidden><span></span><progress max="100" hidden></progress></div>
           <ol class="ed-lines"></ol>
         </section>
       </div>
@@ -150,12 +150,18 @@ export class Editor {
     this.renderLines();
     document.title = `Lyrics · ${s.title}`;
     this.paintSync();
+    // Whisper times lyrics by listening to the singer. A karaoke track has none, so for one it
+    // listens to the original recording, and the times are moved onto the karaoke track.
     api.status().then((st) => { if (this.song?.id === id) this.$('.ed-autosync').hidden = !st.whisper; }).catch(() => {});
+    this.$('.ed-autosync').title = s.kind === 'karaoke'
+      ? 'Whisper listens to the singer in the original recording and times every line and word; the times are then moved onto this karaoke track'
+      : 'Listen to the recording with Whisper and time every line and word';
 
     this.$('.ed-play').disabled = true;
     try {
       await this.engine.load(s);
       this.engine.vocal = Number(this.$('.ed-vocal').value);
+      this.$('.ed-vocal').closest('label').hidden = s.kind === 'karaoke'; // no vocal in a karaoke track
     } catch (e) {
       toast(`Could not load audio: ${e.message}`, 'error');
     }
@@ -174,7 +180,7 @@ export class Editor {
     if (this.dirty) await this.save(true);
     this.closeSearch();
     // Restore the user's singing level for the sing view.
-    try { this.engine.vocal = JSON.parse(localStorage.getItem('karaoke.vocal')) ?? 0.1; } catch { this.engine.vocal = 0.1; }
+    this.engine.vocal = prefs.get('vocalLevel', 0.03);
     this.song = null;
   }
 
@@ -289,30 +295,52 @@ export class Editor {
     try {
       const updated = await api.sync(this.song.id);
       this.song.sync = updated.sync;
-      toast('Syncing the lyrics to the recording (a few minutes)');
+      this.song.melodyJob = updated.melodyJob;
+      this.song.timing = updated.timing;
+      toast(this.song.kind === 'karaoke'
+        ? 'Timing the lyrics on the original recording with Whisper (a few minutes, more if the singer has to be separated first)'
+        : 'Syncing the lyrics to the recording (a few minutes)');
     } catch (e) {
       toast(e.message, 'error');
     }
     this.paintSync();
   }
 
+  /** A karaoke track's Whisper timing runs in its original-recording job: shown like a sync. */
+  syncState() {
+    const song = this.song;
+    if (song?.kind !== 'karaoke') return song?.sync || {};
+    const j = song.melodyJob || {}, t = song.timing || {};
+    if (j.state === 'queued' || j.state === 'running') {
+      return { state: j.state, karaoke: true, stage: jobLabel(j).toLowerCase(), pct: j.state === 'running' ? j.progress || 0 : 0 };
+    }
+    if (j.state === 'error') return { state: 'error', error: `Could not time the lyrics on the original recording: ${j.error}` };
+    if (t.state === 'weak' || t.state === 'skipped' || t.state === 'error') return { state: 'weak', note: t.reason || t.error };
+    return { state: t.state === 'done' ? 'done' : 'none' };
+  }
+
   paintSync() {
-    const s = this.song?.sync || {};
+    const s = this.syncState();
     const busy = s.state === 'queued' || s.state === 'running';
     const btn = this.$('.ed-autosync');
     btn.disabled = busy;
-    btn.textContent = busy ? 'Syncing…' : 'Sync to recording';
-    const msg = s.state === 'queued' ? 'Waiting to sync these lyrics to the recording…'
-      : s.state === 'running' ? `Syncing to the recording: ${s.stage || 'starting'}… This takes a few minutes, and you can leave this page.`
+    const prog = s.karaoke ? (s.state === 'running' ? { pct: s.pct, left: '' } : null) : syncProgress(s);
+    btn.textContent = s.state === 'running' ? `Syncing ${prog.pct}%` : busy ? 'Syncing…' : 'Sync to recording';
+    const msg = s.state === 'queued' ? (s.karaoke ? 'Waiting to time these lyrics on the original recording…' : 'Waiting to sync these lyrics to the recording…')
+      : s.state === 'running' && s.karaoke ? `Timing on the original recording: ${s.stage}… ${prog.pct}%. You can leave this page meanwhile.`
+      : s.state === 'running' ? `Syncing to the recording: ${s.stage || 'starting'}… ${prog.pct}%${prog.left ? `, ${prog.left}` : ''}. You can leave this page meanwhile.`
       : s.state === 'error' ? s.error
       : s.state === 'weak' || s.state === 'skipped' ? s.note : '';
     const note = this.$('.ed-autonote');
-    note.textContent = msg || '';
+    note.querySelector('span').textContent = msg || '';
     note.hidden = !msg;
+    const bar = note.querySelector('progress');
+    bar.hidden = !prog;
+    if (prog) bar.value = prog.pct;
     note.classList.toggle('err', s.state === 'error');
     note.classList.toggle('busy', busy);
     clearTimeout(this.syncTimer);
-    if (busy) this.syncTimer = setTimeout(() => this.pollSync(), 3000);
+    if (busy) this.syncTimer = setTimeout(() => this.pollSync(), 2000);
   }
 
   async pollSync() {
@@ -321,9 +349,13 @@ export class Editor {
     let fresh;
     try { fresh = await api.song(id); } catch { return this.paintSync(); }
     if (this.song?.id !== id) return;
-    const was = this.song.sync?.state;
+    const karaoke = this.song.kind === 'karaoke';
+    const was = karaoke ? this.song.timing?.at : this.song.sync?.state;
     this.song.sync = fresh.sync;
-    if (fresh.sync?.state === 'done' && was !== 'done') {
+    this.song.melodyJob = fresh.melodyJob;
+    this.song.timing = fresh.timing;
+    const doneNow = karaoke ? fresh.timing?.state === 'done' && fresh.timing.at !== was : fresh.sync?.state === 'done' && was !== 'done';
+    if (doneNow) {
       if (!this.dirty) {
         this.song = { ...this.song, ...fresh };
         this.ta.value = fresh.lyrics || '';

@@ -11,12 +11,36 @@ There are two apps that share one song library:
 
 A separate macOS edition is planned. The Rust app already runs on macOS as it is, so that work is mostly packaging: an `.app` bundle and a menu bar.
 
+## Adding a song: karaoke versions from YouTube (web app)
+
+Click **Add a song**, type the song's name (and the artist if you know it), and press **Find karaoke**.
+
+1. **Which song.** Apple's iTunes catalogue says which song you mean: its real title, artist, album and length. When the name fits several songs (*Evidências*), pick the right one from the chips.
+2. **Which video.** [yt-dlp](https://github.com/yt-dlp/yt-dlp) searches YouTube for karaoke versions, and they're ranked by: the word *karaoke* (or *karaokê*, *instrumental*, *playback*…), the song's own words, a length close to the original, known karaoke channels (KaraFun, Sing King, Zoom, Videokê…) and views. Covers, live versions, tutorials and tracks *with guide vocals* drop down. The best one is marked; **Watch** opens any of them on YouTube first.
+3. **Add** downloads only the audio, as MP3 (about 30 seconds). There is nothing to separate: a karaoke track has no lead vocal, so the guide-vocal slider is hidden for it.
+4. **Lyrics.** Taken from the same song if it's already in your library (keeping your corrections), otherwise from LRCLIB, preferring synced lyrics of the original's length.
+5. **Timing.** Those lyrics are timed to the original recording, and karaoke versions are often re-recordings that start earlier or later and run a little faster or slower. So the app compares the karaoke track with the original (your library's copy, or the official audio downloaded for this and deleted afterwards), matching their harmony moment by moment, and moves every timestamp to fit (`server/align.mjs`). Either may start up to 30 s into the other, and the karaoke version may stop early (a chorus left out, an early fade). It only does so when the two clearly match; hover the *Karaoke track* tag to see what was done, e.g. "earlier by 3.7 s, 2.2% faster". The lyrics as they were before are kept in `lyrics.before-align.lrc`.
+
+6. **Whisper timing, from the original.** Lyric sites are often a little off, and a karaoke track has no singer for Whisper to listen to. The original recording does, so in the background the app takes its singer out (your library's Demucs stems if you have the song, otherwise Demucs on the official audio, ~5 minutes), has Whisper time every line and word to that singer (`scripts/sync-lyrics.mjs`), and moves the times onto the karaoke track with the alignment above. This also times lyrics that came without timestamps. The lyric offset goes back to 0, since the times now fit the track; the lyrics before are kept in `lyrics.before-whisper.lrc`. If Whisper recognises fewer than 40% of the lines, the old timing is kept. **Sync to recording** in the lyrics editor runs it again (say, after fixing words), and pasting different lyrics there does too.
+
+The library shows *Downloading NN%*, then *Timing the lyrics…*, then *Karaoke track* with what the background job is doing (*Separating the singer*, *Timing lyrics (Whisper)*, *Finding the melody*); hover *Karaoke track* to see what was done. A song open in the sing view picks up the new lyrics by itself.
+
+**Pitch lane and scoring.** The same job takes the melody from the original's singer and moves it onto the karaoke track. Opening the song to sing puts the job first in line. Once it's there, the pitch lane and pitch scoring work as for any song (it's also used by the Linux app). Until then, or if no original can be found, the lane shows only your own voice and the score is Coverage 65% (singing through each line) and Timing 35% (with Whisper: Words 50%, Coverage 30%, Timing 20%).
+
+**A track that starts late.** Some karaoke videos have a few seconds of silence or a title card before the music. In the sing view, move all the lyrics with **«** / **»** (1 s) and **‹** / **›** (0.1 s), type the offset in the box (below 0 shows the lyrics later), or play to where a line should begin and press **Line starts now** (**N**): the nearest line is moved to that moment and every other line with it. The offset is saved per song.
+
+**Korean songs are shown romanized.** Lyrics in Hangul are shown in Latin letters (Revised Romanization, the way singers pronounce it: 색을 → *saegeul*, 입니다 → *imnida*), on the big lyrics, the pitch lane and the score card. English lines stay as they are. The **한글** button in the sing view switches to Hangul (and **Romanized** back); the choice is remembered. Only the display changes: the saved lyrics, Whisper's word check and the editor keep the Hangul. The Linux app uses a Korean font (Noto Sans CJK or Nanum Gothic) when Hangul is chosen; install one with `sudo pacman -S noto-fonts-cjk`.
+
+Install yt-dlp with `scripts/install-ytdlp.sh` (Homebrew or pacman; YouTube needs a recent yt-dlp, so update it if searches start failing). Adding your own audio files still works: **Or add an audio file**, or drop files on the library. The Linux app plays and scores karaoke tracks added in the web app (they share the library); finding them from the Linux app itself is still to do.
+
+Downloading from YouTube is for your personal use; YouTube's terms don't allow it in general, so it's on you to use it within the rules where you live.
+
 ## How the vocals get removed
 
-1. **Studio stems (best).** [Demucs](https://github.com/facebookresearch/demucs) splits each song into an instrumental track and a vocal track once, right after you add it. While singing you hear the instrumental at full level and the original singer as a quiet guide, 10% by default. Use the **Guide vocal** slider (or ↑ / ↓) to change it.
+1. **Studio stems (best).** [Demucs](https://github.com/facebookresearch/demucs) splits each song into an instrumental track and a vocal track once, right after you add it. While singing you hear the instrumental at full level and the original singer as a quiet guide, 3% by default. The percentage on the **Guide vocal** slider is the real level of the voice; ↑ / ↓ change it in 1% steps up to 10%, then 5%. Set it to 0% for no voice at all.
 2. **Basic vocal cut (fallback).** For songs that have not been split yet, the app removes the centre of the stereo mix, where lead vocals usually sit. It keeps the bass, the cymbals and anything panned left or right. It is instant but not as clean as stems.
 
-Install Demucs with `scripts/install-demucs.sh` (Arch/Omarchy or macOS). Both apps detect it automatically and split new songs as you add them.
+Install Demucs with `scripts/install-demucs.sh` (Arch/Omarchy or macOS). Both apps detect it automatically and split new songs as you add them. The web server also splits, in the background and at low priority, every song that has lyrics, plus any song as soon as it gets lyrics or you open it to sing (that one goes first, and the sing view switches to the clean instrumental by itself, at the next pause if it's playing). About 4–5 minutes a song on an M1 CPU; Demucs on the M1's GPU (`mps`) was twice as slow, so the default is the CPU.
 
 ## Hooking up the home theater
 
@@ -45,6 +69,8 @@ Open **Mic & score** in the sing view and pick your setup:
 | Pitch | 65% | Several times a second your note is compared with the original singer's. Within half a semitone gets full credit, fading to none at one semitone. Any octave counts. |
 | Timing | 20% | Starting each phrase within 0.15 s of the original gets full credit, fading to none at 0.4 s. |
 | Coverage | 15% | How much of the sung part you actually sang. |
+
+**Words (with Whisper installed).** Each line you sing is recorded from the mic and sent to Whisper on this computer (`whisper-server`, started on first use and stopped after 10 idle minutes), which says what words it heard. They're compared with the lyric line, forgiving accents and near misses. Words then count for 20% (Pitch 50%, Timing 15%, Coverage 15%), once at least 40% of the lines have been checked. Each line takes Whisper a few seconds; if it falls behind, lines are skipped rather than delaying the score. Turn it off with *Check the words I sing* in Mic & score. With the *This computer* setup, echo cancellation keeps the singer on the speakers out of the mic. With the home theater, keep the guide vocal low, or its words could count for you.
 
 Pauses never count, and parts you skip aren't held against you. Only the melody inside the lyric lines is scored, so intros, solos and beats between lines never count against you.
 
@@ -96,9 +122,9 @@ Without Whisper (`--no-whisper`, or when it isn't installed), lyrics that alread
 Songs and lyrics are not bundled. Use your own copy of the track.
 
 1. Name the file `Michael Jackson - Break of Dawn.mp3` and drop it on the library, or use **Add songs**. Title and artist fill themselves in from the filename.
-2. If Demucs is installed, the song shows *Separating NN%* and then *Studio stems* (about 1–3 minutes on a CPU). Until then it plays with the basic vocal cut.
+2. If Demucs is installed, the song shows *Separating NN%* and then *Studio stems* (about 1–5 minutes on a CPU). Until then the voice is only reduced in the browser and some of it can still be heard.
 3. Click **Lyrics**. Because the song has no lyrics yet, *Find lyrics online* opens already searching for "Michael Jackson Break of Dawn". Pick a result marked **timed** whose length matches your file. The album version is about 5:30, and results are sorted with the closest match first. Click **Use**, then **Save**.
-4. Click **Sing**. Press **F** for full screen on the TV. If the lyrics run a little ahead of or behind the singer, nudge them with **[** / **]**. The offset is saved per song.
+4. Click **Sing**. Press **F** for full screen on the TV. If the lyrics run a little ahead of or behind the singer, nudge them with **[** / **]** (0.1 s) or **{** / **}** (1 s), type the offset, or press **N** (*Line starts now*) when a line should begin. The offset is saved per song.
 
 If no timed version matches your file, paste plain lyrics instead. In the editor, press **Space** to play and **Enter** at the start of each line to time it. **Backspace** undoes the last tap.
 
@@ -148,17 +174,40 @@ Environment knobs: `KARAOKE_DEMUCS` (path to the binary), `KARAOKE_DEMUCS_MODEL`
 | Space | Play / pause |
 | ← / → | Back / forward 5 s |
 | ↑ / ↓ | Guide vocal louder / quieter |
-| [ / ] | Lyrics earlier / later |
+| [ / ] | Lyrics 0.1 s earlier / later |
+| { / } | Lyrics 1 s earlier / later |
+| N | The nearest lyric line starts now (moves all the lyrics) |
 | F | Full screen |
 | Esc | Back to the library |
+
+## Party queue: guests add songs from their phones (web app)
+
+So nobody has to take over the computer between songs.
+
+1. In the library, click **Party**, then **Turn on party mode**. A QR code and an address (like `http://192.168.1.20:7778`) appear.
+2. Guests on the same Wi-Fi scan the code (or type the address), type their name once, and tap **Add** next to a song. They see the queue and their place in it ("You're #3"), and can **Take back** their own songs. Up to 3 songs per phone can wait at a time. Only songs ready to sing are offered (with lyrics, and downloaded if they're karaoke tracks).
+3. **Not in the library?** Guests can find any song on YouTube exactly as the library's **Add a song** does: type the name, **Find karaoke**, pick the right song if several share the name, then **Add** a video (with **Best match**, **Watch** and the same ranking). The karaoke track is downloaded to this computer, gets its lyrics, Whisper timing and melody as usual, and is queued under the guest's name right away, showing *Downloading NN%* until it can be sung. Songs that aren't ready yet are passed over: the next ready song plays first. Typing a song that isn't in the library shows a **Find “…” on YouTube** button. (Limits, so a party can't swamp the computer: 15 searches a minute per phone, 2 searches at once, 5 guest downloads at once.)
+4. The library shows **Up next** with **Sing now**. In the party panel the host can move songs up or down, remove them, or start any of them.
+5. When a song ends, the sing view shows **Next: song · name** with a countdown (20 s while a score is revealed, 10 s otherwise), then opens and plays it. **Sing now** skips the wait, **Skip** takes the song off the queue, and **Wait** stops the countdown. With party mode on, the QR code shows there too, so new guests can join between songs.
+
+The queue is saved to `<library>/.party.json`, so it survives a restart, and party mode turns itself back on.
+
+**Who can do what.** The app itself still only listens on this computer. Party mode opens a second, small server on the network (port 7778, or `KARAOKE_PARTY_PORT`) that serves only the guest page, the song list with covers, the queue, and the karaoke search. Guests can add songs (from the library or YouTube) and take back their own, and that's all: there is no way from a phone to delete songs, edit lyrics, play anything or change settings. Turning party mode off closes it. The first time, macOS may ask whether Node can accept incoming connections: allow it, or phones can't connect. On Linux, open the port in the firewall if one is on (`sudo ufw allow 7778/tcp`).
+
+The Linux app doesn't show the queue yet; run the web app for parties.
 
 ## Ideas for later
 
 * Key change (pitch shift without changing tempo), via Rubber Band.
 * Automatic lyric timing from the separated vocal track (WhisperX forced alignment).
-* A queue, and adding songs from a phone on the same Wi-Fi.
 * macOS `.app` bundle.
 
 ## Duplicates
 
 Adding a song that is already in the library (the same audio file, or the same title and artist) is refused with a note saying where it is. When the server or the Linux app starts, duplicates that got in some other way are merged: the copy with lyrics, stems and scores is kept (with the best score of all copies), and the others are moved to `<library>/.trash`, from where they can be restored by moving the folder back.
+
+## Song details and covers
+
+Each song's album, year, genre, track number and cover come from the file's own tags first. Whatever they lack is looked up online, using only the title and artist: Apple's iTunes Search API, then MusicBrainz with the Cover Art Archive. This happens in the background for new songs, and again when a song's title or artist is changed. Covers are saved as `cover.jpg` next to the song. The library shows covers, album and year, and can be searched by title, artist, album, genre or year (accents don't matter). The artist buttons show one artist's songs in album order. The sing view shows the cover in its title card, in the top bar, and blurred in the background.
+
+The lyric sync shows its progress (percentage and time left) in the library, the editor and the sing view.

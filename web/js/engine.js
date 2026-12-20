@@ -1,4 +1,5 @@
-// Audio engine. Two modes:
+// Audio engine. Three modes:
+//  - "plain":    a karaoke track (already without the lead vocal), played as it is.
 //  - "stems":    instrumental + vocals tracks, mixed with independent gains. They come from
 //                Demucs (quality "demucs") or from the in-browser separator (quality "split").
 //  - "fallback": the original track through a mid/side filter network that cuts the
@@ -12,14 +13,14 @@ export class Engine extends EventTarget {
     this.master = this.ctx.createGain();
     this.master.connect(this.ctx.destination);
     this.mode = null;
-    this.quality = null; // "demucs" | "split" | "filter"
+    this.quality = null; // "demucs" | "split" | "filter" | "karaoke"
     this.buffers = {};
     this.sources = [];
     this.playing = false;
     this.startAt = 0;   // ctx time when position 0 would have played
     this.pausedAt = 0;  // position in seconds while paused
     this.duration = 0;
-    this._vocal = 0.1;
+    this._vocal = 0.03; // guide vocal level: the gain itself (0.03 = 3%)
     this._music = 1;
     this._build();
   }
@@ -125,7 +126,13 @@ export class Engine extends EventTarget {
     this.stop();
     this.buffers = {};
     const useStems = !forceFallback && song.audio.instrumental && song.audio.vocals;
-    if (useStems) {
+    if (song.kind === 'karaoke') {
+      const inst = await this._decode(song.audio.original, onProgress);
+      this.buffers = { inst };
+      this.mode = 'plain';
+      this.quality = 'karaoke';
+      this.duration = inst.duration;
+    } else if (useStems) {
       const p = [0, 0];
       const report = () => onProgress?.((p[0] + p[1]) / 2);
       const [inst, voc] = await Promise.all([
@@ -170,11 +177,10 @@ export class Engine extends EventTarget {
   _applyGains() {
     const t = this.ctx.currentTime;
     const ramp = (param, v) => param.setTargetAtTime(v, t, 0.03);
-    // Perceptual curve so the low end of the slider is usable.
-    const vocal = this._vocal * this._vocal;
-    if (this.mode === 'stems') {
+    const vocal = this._vocal;
+    if (this.mode === 'stems' || this.mode === 'plain') {
       ramp(this.musicGain.gain, this._music);
-      ramp(this.vocalGain.gain, vocal);
+      ramp(this.vocalGain.gain, this.mode === 'plain' ? 0 : vocal);
       ramp(this.fbOut.gain, 0);
     } else {
       ramp(this.fbVoice.gain, vocal);
@@ -204,7 +210,9 @@ export class Engine extends EventTarget {
       s.start(when, offset);
       return s;
     };
-    if (this.mode === 'stems') {
+    if (this.mode === 'plain') {
+      this.sources = [make(this.buffers.inst, this.musicGain)];
+    } else if (this.mode === 'stems') {
       this.sources = [make(this.buffers.inst, this.musicGain), make(this.buffers.voc, this.vocalGain)];
     } else {
       this.sources = [make(this.buffers.orig, this.fbIn)];

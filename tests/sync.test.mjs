@@ -120,3 +120,18 @@ test('language is guessed from the lyrics', async () => {
   assert.equal(detectLanguage('Yo quiero estar contigo\nEres mi corazón y nunca te dejaré\nPero ahora no estoy'), 'es');
   assert.equal(detectLanguage('la la la\noh oh'), 'auto');
 });
+
+test('sync progress moves on between Whisper reports and estimates the time left', async () => {
+  const { syncProgress } = await import('../web/js/api.js');
+  const t = (s) => new Date(Date.UTC(2026, 0, 1, 0, 0, s)).toISOString();
+  const ms = (s) => Date.parse(t(s));
+  assert.equal(syncProgress({ state: 'queued' }), null);
+  // Whisper started at 20 s with 15% done; at 80 s it reported 35%: 20 points a minute.
+  const sync = { state: 'running', startedAt: t(0), stageAt: t(10), stageFrom: 0.15, paceAt: t(20), paceFrom: 0.15, progress: 0.35, progressAt: t(80) };
+  assert.equal(syncProgress(sync, ms(80)).pct, 35);
+  assert.equal(syncProgress(sync, ms(95)).pct, 40, 'keeps moving at the same pace');
+  assert.equal(syncProgress(sync, ms(300)).pct, 43, 'but never runs far ahead of the last report');
+  assert.equal(syncProgress(sync, ms(80)).left, 'about 3 min left'); // 65 points at 20 a minute
+  assert.equal(syncProgress({ ...sync, paceFrom: 0.35 }, ms(80)).left, '', 'no pace yet: no estimate');
+  assert.equal(syncProgress({ ...sync, progress: 0.12, paceFrom: 0.03 }, ms(80)).left, '', 'early steps: no estimate');
+});

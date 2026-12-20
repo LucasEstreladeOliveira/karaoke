@@ -8,6 +8,7 @@ mod library;
 mod lrc;
 mod lyrics_search;
 mod pitch;
+mod romanize;
 mod score;
 mod separation;
 mod settings;

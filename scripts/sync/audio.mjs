@@ -68,7 +68,7 @@ export function resample(x, from, to) {
  * Load the song as stereo, and its vocals: from Demucs' vocal stem when there is one, otherwise
  * separated here (centre of the mix, voice band, sustained sounds). Returns mono Float32 arrays.
  */
-export function loadSong(originalFile, vocalsFile, dir, log = () => {}) {
+export function loadSong(originalFile, vocalsFile, dir, log = () => {}, onProgress = () => {}) {
   const mixWav = path.join(dir, 'mix.wav');
   decodeToWav(originalFile, mixWav);
   const { rate, channels } = readWav(mixWav);
@@ -84,7 +84,7 @@ export function loadSong(originalFile, vocalsFile, dir, log = () => {}) {
   } else {
     log('Separating the vocals from the mix…');
     const l = L.slice(), r = R.slice();
-    separate(l, r, rate); // l, r become the vocals
+    separate(l, r, rate, onProgress); // l, r become the vocals
     vocals = new Float32Array(l.length);
     for (let i = 0; i < l.length; i++) vocals[i] = 0.5 * (l[i] + r[i]);
     vocalSource = 'separated';

@@ -27,6 +27,8 @@ pub enum Nav {
 pub struct SingState {
     pub song: Song,
     pub lyrics: Lyrics,
+    /// The lyrics on screen: Korean romanized unless chosen otherwise. Scoring uses `lyrics`.
+    pub shown: Lyrics,
     pub ready: bool,
     pub last_activity: Instant,
     pub seek_drag: Option<f64>,
@@ -117,7 +119,7 @@ impl KaraokeApp {
         }
         let settings = Settings::load();
         let engine = Engine::new(settings.output_device.as_deref(), settings.low_latency);
-        engine.set_vocal(settings.vocal);
+        engine.set_vocal(settings.vocal_level);
         engine.set_music(settings.music);
         engine.set_mic_volume(settings.mic_volume);
         engine.set_mic_reverb(settings.mic_reverb);
@@ -167,7 +169,7 @@ impl KaraokeApp {
     }
 
     pub fn save_settings(&mut self) {
-        self.settings.vocal = self.engine.vocal();
+        self.settings.vocal_level = self.engine.vocal();
         self.settings.music = self.engine.music();
         self.settings.save();
     }
@@ -260,7 +262,7 @@ impl KaraokeApp {
             }
             View::Edit(e) => {
                 self.engine.stop();
-                self.engine.set_vocal(self.settings.vocal);
+                self.engine.set_vocal(self.settings.vocal_level);
                 if e.dirty {
                     self.save_edit(&e);
                 }
@@ -273,15 +275,22 @@ impl KaraokeApp {
                 View::Library
             }
             Nav::Sing(id) => match self.lib.read(&id) {
+                Ok(song) if !song.playable() => {
+                    self.toast_err("This karaoke track is still downloading (or its download failed). Check the web app.".to_string());
+                    self.rescan();
+                    View::Library
+                }
                 Ok(song) => {
                     let lyrics = crate::lrc::parse(&self.lib.lyrics(&id), false);
-                    self.engine.load(self.lib.original_path(&song), self.lib.stem_paths(&song));
+                    let shown = crate::romanize::shown(&lyrics, self.settings.korean_hangul);
+                    self.engine.load(self.lib.original_path(&song), self.lib.stem_paths(&song), song.is_karaoke());
                     if self.settings.fullscreen_when_singing {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
                     }
                     View::Sing(SingState {
                         song,
                         lyrics,
+                        shown,
                         ready: false,
                         last_activity: Instant::now(),
                         seek_drag: None,
@@ -310,7 +319,7 @@ impl KaraokeApp {
                     let text = self.lib.lyrics(&id);
                     let lines = crate::lrc::parse(&text, true).lines;
                     let target = lines.iter().position(|l| l.time.is_none()).unwrap_or(0);
-                    self.engine.load(self.lib.original_path(&song), self.lib.stem_paths(&song));
+                    self.engine.load(self.lib.original_path(&song), self.lib.stem_paths(&song), song.is_karaoke());
                     let search = text.trim().is_empty().then(|| SearchState {
                         query: [song.artist.as_str(), song.title.as_str()]
                             .iter()
@@ -625,7 +634,9 @@ impl eframe::App for KaraokeApp {
     }
 }
 
-/// Look for a heavy system font for the lyrics; fall back to egui's default.
+/// Look for a heavy system font for the lyrics; fall back to egui's default. A Korean font is
+/// added behind every font when one is installed, so Hangul (chosen instead of romanized
+/// lyrics, or in titles) shows as letters rather than boxes.
 fn install_fonts(ctx: &egui::Context) -> FontFamily {
     let candidates = [
         // Linux (Arch / Omarchy packages)
@@ -638,18 +649,36 @@ fn install_fonts(ctx: &egui::Context) -> FontFamily {
         "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
         "/Library/Fonts/Arial Bold.ttf",
     ];
-    for path in candidates {
-        if let Ok(bytes) = std::fs::read(path) {
-            let mut fonts = egui::FontDefinitions::default();
-            fonts.font_data.insert("lyrics".into(), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
-            let mut fam = vec!["lyrics".to_string()];
-            fam.extend(fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default());
-            fonts.families.insert(FontFamily::Name("lyrics".into()), fam);
-            ctx.set_fonts(fonts);
-            return FontFamily::Name("lyrics".into());
+    // (path, face index): Noto Sans CJK collections hold JP, KR, SC, TC, HK in that order.
+    let korean = [
+        ("/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc", 1),
+        ("/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc", 1),
+        ("/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc", 1),
+        ("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc", 1),
+        ("/usr/share/fonts/TTF/NanumGothicBold.ttf", 0),
+        ("/usr/share/fonts/nanum/NanumGothicBold.ttf", 0),
+        ("/usr/share/fonts/truetype/nanum/NanumGothicBold.ttf", 0),
+        ("/System/Library/Fonts/Supplemental/AppleGothic.ttf", 0),
+    ];
+    let mut fonts = egui::FontDefinitions::default();
+    let lyrics = candidates.iter().find_map(|p| std::fs::read(p).ok());
+    let has_lyrics = lyrics.is_some();
+    if let Some(bytes) = lyrics {
+        fonts.font_data.insert("lyrics".into(), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
+        let mut fam = vec!["lyrics".to_string()];
+        fam.extend(fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default());
+        fonts.families.insert(FontFamily::Name("lyrics".into()), fam);
+    }
+    if let Some((bytes, index)) = korean.iter().find_map(|(p, i)| std::fs::read(p).ok().map(|b| (b, *i))) {
+        let mut data = egui::FontData::from_owned(bytes);
+        data.index = index;
+        fonts.font_data.insert("korean".into(), std::sync::Arc::new(data));
+        for fam in fonts.families.values_mut() {
+            fam.push("korean".into());
         }
     }
-    FontFamily::Proportional
+    ctx.set_fonts(fonts);
+    if has_lyrics { FontFamily::Name("lyrics".into()) } else { FontFamily::Proportional }
 }
 
 fn apply_style(ctx: &egui::Context, t: &Theme) {

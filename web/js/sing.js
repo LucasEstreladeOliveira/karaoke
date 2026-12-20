@@ -1,13 +1,20 @@
 // Sing view: full-screen lyrics, transport, guide-vocal and music levels, lyric offset,
 // microphone setup and scoring.
 
-import { api, esc, fmtTime, toast, prefs } from './api.js';
+import { api, esc, fmtTime, toast, prefs, syncProgress, jobLabel } from './api.js';
 import { parseLrc } from './lrc.js';
 import { Stage, lineEnd } from './stage.js';
 import { Mic, SETUPS } from './mic.js';
-import { Scorer, pitchCredit, LEVELS } from './score.js';
+import { Scorer, pitchCredit, LEVELS, pitchlessRef } from './score.js';
 import { notesFromMelody, gateMelody, MELODY_ALGO } from './pitch.js';
 import { revealScore, CHEERS } from './reveal.js';
+import { LineRecorder, wav16k } from './listen.js';
+import { wordCredit } from './words.js';
+import { NextUp, takeAutoplay } from './party.js';
+import { romanizeLyrics, hasHangul } from './romanize.js';
+
+const WORDS_TAIL = 0.6;    // keep recording this long after a line ends (singers run late)
+const WORDS_BACKLOG = 3;   // lines waiting for Whisper before new ones are skipped
 
 const LANE_PAST = 2.5;    // seconds of history in the pitch lane
 const LANE_FUTURE = 4;    // seconds of upcoming notes
@@ -25,6 +32,10 @@ export class SingView {
     this.notes = [];
     this.scorer = null;
     this.lastSongT = null;
+    this.recorder = null;      // mic recording for the word check (Whisper)
+    this.wordJobs = new Set();
+    this.wordsSent = new Set();
+    this.wordsAvailable = false;
 
     root.innerHTML = `
       <div class="sing-bg" aria-hidden="true"></div>
@@ -33,9 +44,11 @@ export class SingView {
       <div class="rating-pop" aria-live="polite"></div>
       <div class="sing-top">
         <button class="btn icon back" title="Back to library (Esc)" aria-label="Back to library">←</button>
+        <img class="now-cover" alt="" hidden>
         <div class="now"><b class="now-title"></b><span class="now-artist"></span></div>
         <span class="mode-tag"></span>
         <span class="sync-tag" hidden title="Whisper is timing the lyrics to this recording. They will update by themselves.">Syncing lyrics…</span>
+        <button class="btn ghost script-btn" hidden></button>
         <button class="btn ghost to-edit">Edit lyrics</button>
       </div>
       <div class="loading"><div class="loading-box"><p>Loading song…</p><progress max="1" value="0"></progress></div></div>
@@ -58,11 +71,15 @@ export class SingView {
             <input class="music" type="range" min="0" max="1.5" step="0.01">
             <output class="music-out"></output>
           </label>
-          <div class="offset" title="Move the lyrics if they run ahead of or behind the singer">
+          <div class="offset" title="Move all the lyrics if they run ahead of or behind the music">
             <span>Lyrics</span>
-            <button class="btn ghost off-earlier" title="Show lyrics earlier ( [ )">earlier</button>
-            <output class="off-out">0.0s</output>
-            <button class="btn ghost off-later" title="Show lyrics later ( ] )">later</button>
+            <button class="btn ghost off-earlier1" title="Show lyrics 1 second earlier ( { )">«</button>
+            <button class="btn ghost off-earlier" title="Show lyrics 0.1 s earlier ( [ )">‹</button>
+            <input class="off-in" type="number" step="0.1" min="-30" max="30" inputmode="decimal"
+              title="Lyrics offset in seconds: below 0 shows them later (for a track that starts late), above 0 earlier" aria-label="Lyrics offset in seconds">
+            <button class="btn ghost off-later" title="Show lyrics 0.1 s later ( ] )">›</button>
+            <button class="btn ghost off-later1" title="Show lyrics 1 second later ( } )">»</button>
+            <button class="btn ghost off-now" title="Press when a line should start: moves all the lyrics so the nearest line starts now ( N )">Line starts now</button>
           </div>
           <button class="btn ghost mic-btn" aria-expanded="false">Mic &amp; score</button>
           <button class="btn icon fs" title="Full screen (F)" aria-label="Full screen">⛶</button>
@@ -87,6 +104,7 @@ export class SingView {
           <div class="mic-opts">
             <label class="check"><input type="checkbox" class="opt-scoring"> Score my singing</label>
             <label class="check"><input type="checkbox" class="opt-lane"> Show the pitch lane</label>
+            <label class="check opt-words-wrap" hidden title="Each line you sing is sent to Whisper on this computer, which checks the words. They count for 20% of the score."><input type="checkbox" class="opt-words"> Check the words I sing (Whisper)</label>
             <label class="check opt-monitor-wrap"><input type="checkbox" class="opt-monitor"> Hear my voice through the speakers</label>
           </div>
           <div class="level-row">
@@ -116,6 +134,7 @@ export class SingView {
 
     $('.back').onclick = () => { location.hash = '#/'; };
     $('.to-edit').onclick = () => { location.hash = `#/edit/${this.song.id}`; };
+    $('.script-btn').onclick = () => this.toggleScript();
     $('.play').onclick = () => engine.toggle();
     $('.fs').onclick = () => toggleFullscreen();
 
@@ -123,15 +142,28 @@ export class SingView {
     seek.addEventListener('input', () => { this.seeking = true; $('.t-cur').textContent = fmtTime(Number(seek.value)); });
     seek.addEventListener('change', () => { engine.seek(Number(seek.value)); this.seeking = false; });
 
+    // The slider is on a square-root scale so the quiet end (1-10%) gets most of its travel;
+    // the number shown is the real level.
     const vocal = $('.vocal');
-    vocal.value = engine.vocal = prefs.get('vocal', 0.1);
-    vocal.addEventListener('input', () => this.setVocal(Number(vocal.value)));
+    engine.vocal = prefs.get('vocalLevel', 0.03);
+    vocal.value = Math.sqrt(engine.vocal);
+    vocal.addEventListener('input', () => this.setVocal(Number(vocal.value) ** 2));
     const music = $('.music');
     music.value = engine.music = prefs.get('music', 1);
     music.addEventListener('input', () => { engine.music = Number(music.value); prefs.set('music', engine.music); this.paintLevels(); });
 
     $('.off-earlier').onclick = () => this.nudgeOffset(0.1);
     $('.off-later').onclick = () => this.nudgeOffset(-0.1);
+    $('.off-earlier1').onclick = () => this.nudgeOffset(1);
+    $('.off-later1').onclick = () => this.nudgeOffset(-1);
+    $('.off-now').onclick = () => this.lineStartsNow();
+    const offIn = $('.off-in');
+    offIn.addEventListener('change', () => {
+      const v = Number(offIn.value);
+      if (Number.isFinite(v) && offIn.value.trim() !== '') this.setOffset(v);
+      else this.paintOffset();
+    });
+    offIn.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === 'Escape') offIn.blur(); });
 
     // Mic & score panel
     $('.mic-btn').onclick = () => this.toggleMicPanel();
@@ -149,6 +181,7 @@ export class SingView {
     };
     bind('.opt-scoring', 'scoring', () => this.resetScore());
     bind('.opt-lane', 'lane');
+    bind('.opt-words', 'words');
     this.root.querySelectorAll('[data-level]').forEach((b) => {
       b.onclick = () => { this.mic.set('level', b.dataset.level); this.resetScore(); this.paintMicPanel(); };
     });
@@ -164,8 +197,18 @@ export class SingView {
       if (act === 'close') this.hideScoreCard();
     });
 
-    engine.addEventListener('statechange', () => this.paintPlay());
-    engine.addEventListener('ended', () => { this.root.classList.add('ended'); this.finishScore(); this.wake(); });
+    engine.addEventListener('statechange', () => {
+      this.paintPlay();
+      if (this.stemsReady && !engine.playing && !this.swapping) this.useStems();
+    });
+    this.nextUp = new NextUp(root);
+    engine.addEventListener('ended', () => {
+      const scoring = this.scoringActive;
+      this.root.classList.add('ended');
+      this.finishScore();
+      this.wake();
+      this.nextUp.songEnded({ scoring }); // party queue: the next song, with a countdown
+    });
 
     this.onKey = (e) => this.key(e);
     this.onMove = () => this.wake();
@@ -176,6 +219,7 @@ export class SingView {
   async show(id) {
     this.root.classList.remove('ended');
     this.hideScoreCard();
+    this.nextUp.cancel();
     this.$('.loading').classList.add('on');
     document.addEventListener('keydown', this.onKey);
     document.addEventListener('pointermove', this.onMove);
@@ -195,8 +239,13 @@ export class SingView {
     this.$('.now-artist').textContent = s.artist ? ` · ${s.artist}` : '';
     document.title = `${s.title} · Karaoke`;
     this.parsed = parseLrc(s.lyrics);
-    this.stage.setLyrics(this.parsed, { title: s.title, artist: s.artist });
+    this.showLyrics();
     this.paintOffset();
+    // The album cover: small in the top bar, and blurred behind everything.
+    this.$('.now-cover').hidden = !s.coverUrl;
+    if (s.coverUrl) this.$('.now-cover').src = s.coverUrl;
+    this.$('.sing-bg').style.setProperty('--cover', s.coverUrl ? `url("${s.coverUrl}")` : 'none');
+    this.root.classList.toggle('has-cover', !!s.coverUrl);
     this.offsetDirty = false;
     this.watchSync();
 
@@ -215,15 +264,7 @@ export class SingView {
     if (!s.duration || Math.abs(s.duration - this.engine.duration) > 1) {
       api.update(s.id, { duration: Math.round(this.engine.duration) }).catch(() => {});
     }
-    const tag = this.$('.mode-tag');
-    const q = this.engine.quality;
-    tag.textContent = { demucs: 'Studio stems', split: 'Vocals reduced', filter: 'Basic vocal cut' }[q];
-    tag.className = `mode-tag ${q === 'demucs' ? 'stems' : 'fallback'}`;
-    tag.title = {
-      demucs: 'Vocals and instruments were separated with Demucs.',
-      split: 'The vocals were separated in the browser. Some echo of the voice can remain: separate the song with Demucs for studio-clean results.',
-      filter: 'The centre of the stereo mix is filtered out in the browser. Separate the song with Demucs for a much cleaner result.',
-    }[q];
+    this.paintQuality();
     this.$('.seek').max = this.engine.duration;
     this.$('.t-dur').textContent = fmtTime(this.engine.duration);
     this.$('.loading').classList.remove('on');
@@ -231,14 +272,108 @@ export class SingView {
     this.paintPlay();
     this.loop();
     if (this.mic.settings.enabled) this.toggleMic(this.mic.settings.deviceId, true);
+    if (takeAutoplay(id)) this.engine.play().catch(() => {}); // started from the party queue
     this.paintMicPanel();
     this.wake();
     this.prepareMelody(s.id);
+    api.status().then((st) => {
+      if (this.song?.id !== id) return;
+      this.wordsAvailable = !!st.words;
+      this.paintMicPanel();
+      // Not split by Demucs yet: ask for it now, ahead of the background queue.
+      if (st.demucs && !['demucs', 'karaoke'].includes(this.engine.quality)) {
+        api.separate(id, true).then(() => this.watchStems()).catch(() => {});
+      }
+      // A karaoke track waiting for its lyric timing or melody: hurry the job that finds them.
+      if (this.engine.quality === 'karaoke' && ['queued', 'running'].includes(this.song.melodyJob?.state)) {
+        api.separate(id, true).then(() => this.watchMelody()).catch(() => {});
+      }
+    }).catch(() => {});
+  }
+
+  paintQuality() {
+    const tag = this.$('.mode-tag');
+    const q = this.engine.quality;
+    const st = this.song?.stems || {};
+    const busy = q !== 'demucs' && (st.state === 'queued' || st.state === 'running');
+    this.$('.vocal').closest('.slider').hidden = q === 'karaoke'; // no guide vocal in a karaoke track
+    if (q === 'karaoke') {
+      const v = this.song?.source || {};
+      tag.textContent = 'Karaoke track';
+      tag.className = 'mode-tag stems';
+      tag.title = v.videoTitle ? `From the YouTube video “${v.videoTitle}”${v.channel ? ` by ${v.channel}` : ''}.` : 'A karaoke version of the song: no lead vocal.';
+      tag.onclick = null;
+      return;
+    }
+    tag.textContent = this.stemsReady ? 'Studio stems ready: click to switch'
+      : busy ? (st.state === 'running' ? `Removing the voice ${st.progress || 0}%` : 'Removing the voice: waiting')
+      : { demucs: 'Studio stems', split: 'Vocals reduced', filter: 'Basic vocal cut' }[q];
+    tag.className = `mode-tag ${q === 'demucs' ? 'stems' : 'fallback'}${this.stemsReady ? ' ready' : ''}`;
+    tag.title = this.stemsReady ? 'Demucs finished separating this song. It switches by itself when you pause.'
+      : busy ? 'Demucs is separating the voice from the instruments. Until it finishes, the voice is only reduced in the browser and some of it can still be heard. The clean instrumental loads by itself.'
+      : {
+        demucs: 'Vocals and instruments were separated with Demucs.',
+        split: 'The vocals were separated in the browser. Some echo of the voice can remain: separate the song with Demucs for studio-clean results.',
+        filter: 'The centre of the stereo mix is filtered out in the browser. Separate the song with Demucs for a much cleaner result.',
+      }[q];
+    tag.onclick = this.stemsReady ? () => this.useStems() : null;
+  }
+
+  /** Poll Demucs progress for the open song; load the clean stems once they exist. */
+  watchStems() {
+    clearTimeout(this.stemsTimer);
+    const id = this.song?.id;
+    if (!id || this.engine.quality === 'demucs') return;
+    this.stemsTimer = setTimeout(async () => {
+      const fresh = await api.song(id).catch(() => null);
+      if (!fresh || this.song?.id !== id) return;
+      this.song.stems = fresh.stems;
+      if (fresh.stems?.state === 'done' && fresh.audio?.instrumental) {
+        this.song.audio = fresh.audio;
+        if (!this.engine.playing) return this.useStems();
+        this.stemsReady = true; // switch at the next pause, or when the tag is clicked
+        this.paintQuality();
+        return;
+      }
+      this.paintQuality();
+      if (['queued', 'running'].includes(fresh.stems?.state)) this.watchStems();
+    }, 4000);
+  }
+
+  /** Swap the browser-reduced audio for the Demucs stems, keeping the position. */
+  async useStems() {
+    if (this.swapping || !this.song?.audio?.instrumental) return;
+    this.swapping = true;
+    const id = this.song.id;
+    const at = this.engine.currentTime;
+    const wasPlaying = this.engine.playing;
+    try {
+      await this.engine.load(this.song);
+      if (this.song?.id !== id) return;
+      this.stemsReady = false;
+      this.engine.seek(at);
+      if (wasPlaying) await this.engine.play();
+      this.paintQuality();
+      // The melody can now come from the clean vocals; not in the middle of a scored run.
+      if (!wasPlaying && at < 1) this.prepareMelody(id);
+      toast('Clean instrumental loaded');
+    } catch (e) {
+      toast(`Could not load the separated tracks: ${e.message}`, 'error');
+    } finally {
+      this.swapping = false;
+    }
   }
 
   hide() {
     cancelAnimationFrame(this.raf);
+    this.nextUp.cancel();
+    this.recorder?.stop();
+    this.wordJobs.clear();
+    this.wordsWarm = false;
     clearTimeout(this.syncTimer);
+    clearTimeout(this.stemsTimer);
+    clearTimeout(this.melodyTimer);
+    this.stemsReady = false;
     this.engine._splitWorker?.terminate();
     this.engine.stop();
     this.mic.disable(false);
@@ -256,6 +391,16 @@ export class SingView {
 
   /** Load the reference melody, or extract it (once) from the vocals or the mix. */
   async prepareMelody(id) {
+    // A karaoke track has no singer: its melody comes from the original recording, found by the
+    // server (melodyJob). Until it's there, score without pitch.
+    if (this.engine.quality === 'karaoke') {
+      const saved = await api.melody(id).catch(() => null);
+      if (this.song?.id !== id) return;
+      if (saved?.f0?.length) return this.useMelody(saved);
+      this.useMelody({ source: 'karaoke', pitchless: true });
+      this.watchMelody();
+      return;
+    }
     // Best melody source available now: Demucs vocals > browser-separated vocals > full mix.
     const RANK = { mix: 0, split: 1, stems: 2 };
     const source = { demucs: 'stems', split: 'split', filter: 'mix' }[this.engine.quality];
@@ -285,10 +430,73 @@ export class SingView {
   useMelody(m) {
     this.melody = m;
     this.resetScore();
-    if (!this.notes.length) this.melodyNote('No singing found in this song, so there is nothing to score.');
+    if (m.pitchless) this.paintMelodyJob();
+    else if (!this.notes.length) this.melodyNote('No singing found in this song, so there is nothing to score.');
     else if (m.source === 'mix') this.melodyNote('Scores are rough for this song: the melody was guessed from the full mix. Split it with Demucs for accurate scoring.');
     else if (m.source === 'split') this.melodyNote('Scores are approximate: the melody comes from vocals separated in the browser. Demucs makes them exact.');
     else this.melodyNote('');
+  }
+
+  /** What the server is doing to find a karaoke track's melody, while there is none. */
+  paintMelodyJob() {
+    if (!this.melody?.pitchless) return;
+    const j = this.song?.melodyJob || {};
+    const busy = j.state === 'queued' || j.state === 'running';
+    this.melodyNote(!this.scorer ? 'Karaoke track: scoring needs synced lyrics.'
+      : busy ? `Finding the melody in the original recording${j.stage ? `: ${j.stage.toLowerCase()}` : ''}${j.progress ? ` ${j.progress}%` : ''}… Until then the score is your timing and singing every line, and the lane shows only your voice.`
+      : j.state === 'error' ? `No melody for this karaoke track (${j.error}), so the score is your timing and singing every line.`
+      : 'Karaoke track: the score is your timing and singing every line.');
+  }
+
+  /**
+   * Poll a karaoke track's original-recording job (meta.melodyJob): it times the lyrics with
+   * Whisper and finds the melody. New lyric times are used as soon as they're there; the melody
+   * between runs, not mid-song.
+   */
+  watchMelody() {
+    clearTimeout(this.melodyTimer);
+    const id = this.song?.id;
+    if (!id || this.song.kind !== 'karaoke') return;
+    this.paintJobTag();
+    this.melodyTimer = setTimeout(async () => {
+      const fresh = await api.song(id).catch(() => null);
+      if (!fresh || this.song?.id !== id) return;
+      this.song.melodyJob = fresh.melodyJob;
+      this.song.timing = fresh.timing;
+      this.paintMelodyJob();
+      if (fresh.lyrics !== this.song.lyrics && fresh.timing?.state === 'done') {
+        this.song.lyrics = fresh.lyrics;
+        this.song.offset = fresh.offset || 0;
+        this.offsetDirty = false;
+        this.parsed = parseLrc(fresh.lyrics);
+        this.showLyrics();
+        this.paintOffset();
+        if (this.melody && !this.engine.playing) this.resetScore();
+        toast(`Lyrics timed by Whisper on the original recording (${fresh.timing.heard} of ${fresh.timing.lines} lines heard)`);
+      }
+      const st = fresh.melodyJob?.state;
+      if (st === 'done' && this.melody?.pitchless) {
+        if (this.engine.playing) return this.watchMelody(); // wait for a pause
+        await this.prepareMelody(id);
+        if (!this.melody?.pitchless) toast('Melody found: the pitch lane is on');
+      }
+      if (st === 'queued' || st === 'running') this.watchMelody();
+      else this.paintJobTag();
+    }, 4000);
+  }
+
+  /** The top-bar tag while the original-recording job runs ("Timing lyrics 40%"). */
+  paintJobTag() {
+    if (this.song?.kind !== 'karaoke') return;
+    const j = this.song.melodyJob || {};
+    const busy = j.state === 'queued' || j.state === 'running';
+    const tag = this.$('.sync-tag');
+    tag.hidden = !busy;
+    if (!busy) return;
+    const label = jobLabel(j);
+    tag.textContent = `${label}${j.progress && j.state === 'running' ? ` ${j.progress}%` : '…'}`;
+    tag.title = 'Working from the original recording: Whisper times the lyrics to its singer, and its melody becomes the pitch lane. Both are moved onto this karaoke track, and update by themselves.';
+    tag.style.setProperty('--p', `${j.state === 'running' ? j.progress || 0 : 0}%`);
   }
 
   melodyNote(text) {
@@ -296,7 +504,7 @@ export class SingView {
   }
 
   get scoringActive() {
-    return !!(this.mic.on && this.mic.settings.scoring && this.melody && this.notes?.length);
+    return !!(this.mic.on && this.mic.settings.scoring && this.melody && this.scorer);
   }
 
   /**
@@ -305,17 +513,26 @@ export class SingView {
    */
   resetScore() {
     this.lastSongT = null;
+    this.wordsSent = new Set();
     this.scorer = null;
     this.notes = [];
     this.laneLines = [];
     if (!this.melody) return;
     const off = this.song.offset || 0;
     const lines = this.parsed.synced
-      ? this.parsed.lines.map((l, i) => (l.text ? { start: l.time - off, end: lineEnd(this.parsed.lines, i) - off, text: l.text } : null))
+      ? this.parsed.lines.map((l, i) => (l.text ? { start: l.time - off, end: lineEnd(this.parsed.lines, i) - off, text: l.text, show: this.shown?.lines[i]?.text ?? l.text, index: i } : null))
       : [];
     this.lineIndex = [];
     const kept = [];
     lines.forEach((l, i) => { if (l) { kept.push(l); this.lineIndex.push(i); } });
+    if (this.melody.pitchless) {
+      this.laneLines = kept;
+      this.laneCenter = 57; // no melody to centre on: your voice is folded around A3
+      if (!kept.length) return;
+      const hop = 0.02;
+      this.scorer = new Scorer(pitchlessRef(kept, this.engine.duration, hop), hop, kept, { level: this.mic.settings.level, pitch: false });
+      return;
+    }
     const ref = gateMelody(this.melody.f0, this.melody.hop, kept);
     this.notes = notesFromMelody(ref, this.melody.hop);
     this.laneLines = kept;
@@ -337,6 +554,7 @@ export class SingView {
     if (panelOpen) this.paintMeter();
     const songT = t - this.mic.scoreDelay;
     this.scorer.push(songT, midi);
+    this.checkWords(songT);
     if (this.lastSongT != null) {
       for (const ev of this.scorer.advance(this.lastSongT, songT)) this.popRating(ev);
     }
@@ -353,19 +571,68 @@ export class SingView {
     this.popTimer = setTimeout(() => { el.className = 'rating-pop'; }, 1400);
   }
 
-  finishScore() {
+  // ------------------------------------------------------------ word check (Whisper)
+
+  /** Record the mic for the word check when it is wanted and possible. */
+  armWords() {
+    const on = this.wordsAvailable && this.mic.settings.words !== false && this.mic.on && this.scoringActive;
+    if (!on) { this.recorder?.stop(); return; }
+    if (!this.wordsWarm) { this.wordsWarm = true; api.warmWords().catch(() => {}); }
+    const ctx = this.engine.ctx;
+    this.recorder ??= new LineRecorder(ctx, this.mic.tap,
+      (ctxT) => (this.engine.playing ? this.engine.currentTime - (ctx.currentTime - ctxT) - this.mic.inputDelay : null));
+    this.recorder.start().catch((e) => { console.warn('Word check unavailable:', e); this.wordsAvailable = false; });
+  }
+
+  /** Send each line that has just been sung to Whisper, and score its words. */
+  checkWords(songT) {
+    if (!this.recorder?.node || !this.scorer) return;
+    const scorer = this.scorer;
+    this.laneLines.forEach((l, k) => {
+      if (this.wordsSent.has(k) || songT < l.end + WORDS_TAIL) return;
+      this.wordsSent.add(k);
+      if (!scorer.lineHeard(k)) return; // skipped by seeking: not judged
+      if (scorer.lineSung(k) < 0.15) { scorer.setWords(k, 0); return; } // nothing sung
+      if (this.wordJobs.size >= WORDS_BACKLOG) return; // Whisper is behind: skip, don't lag
+      // A little before and after the line, but not into its neighbours (Whisper may follow them).
+      const prev = this.laneLines[k - 1], next = this.laneLines[k + 1];
+      const a = Math.max(l.start - 0.3, prev ? prev.end - 0.1 : -Infinity);
+      const b = Math.min(l.end + WORDS_TAIL, next ? next.start + 0.15 : Infinity, a + 10);
+      const x = this.recorder.slice(a, b);
+      if (!x) return;
+      const job = api.hear(this.song.id, wav16k(x))
+        .then((r) => scorer.setWords(k, wordCredit(l.text, r.text).credit))
+        .catch(() => {})
+        .finally(() => this.wordJobs.delete(job));
+      this.wordJobs.add(job);
+    });
+  }
+
+  async finishScore() {
     if (!this.scorer || !this.scoringActive) return;
-    this.scorer.advance(this.lastSongT ?? 0, this.engine.duration + 1);
-    const r = this.scorer.result();
+    const scorer = this.scorer;
+    scorer.advance(this.lastSongT ?? 0, this.engine.duration + 1);
+    if (this.recorder?.node) {
+      this.checkWords(this.engine.duration + 10); // the last lines
+      if (this.wordJobs.size) {
+        // Give Whisper a few seconds for the last lines, behind the opening of the score card.
+        const card = this.$('.score-card');
+        card.innerHTML = '<div class="sc-box" data-stage="tease"><p class="sc-tease">And your score is<span class="dots"><i>.</i><i>.</i><i>.</i></span></p></div>';
+        card.hidden = false;
+        await Promise.race([Promise.allSettled([...this.wordJobs]), new Promise((r) => setTimeout(r, 8000))]);
+        if (this.scorer !== scorer) { card.hidden = true; return; }
+      }
+    }
+    const r = scorer.result();
     this.lastSongT = null;
-    if (r.frames < 100) return; // under ~2 s of melody heard: not worth a card
+    if (r.frames < 100) { this.$('.score-card').hidden = true; return; } // under ~2 s of melody heard
     const prevBest = this.song.bestScore?.score ?? null;
     api.update(this.song.id, { lastScore: { score: r.score, grade: r.grade, level: this.mic.settings.level } })
       .then((u) => { this.song.bestScore = u.bestScore; })
       .catch(() => {});
     const lineText = (res) => {
       if (!res) return '';
-      const l = this.parsed.lines[this.lineIndex[res.index]];
+      const l = (this.shown || this.parsed).lines[this.lineIndex[res.index]];
       return l ? esc(l.text) : '';
     };
     const pct = (x) => `${Math.round(x * 100)}%`;
@@ -381,9 +648,10 @@ export class SingView {
         <div class="sc-main"><span class="sc-grade g-${r.grade}">${r.grade}</span><span class="sc-score">0</span></div>
         <p class="sc-cheer g-${r.grade}">${CHEERS[r.grade]}</p>
         ${newBest ? '<p class="sc-best">New best!</p>' : `<p class="sc-prev">Best ${prevBest}</p>`}
-        ${bar('Pitch', r.pitch, '65%')}
-        ${bar('Timing', r.timing, '20%')}
-        ${bar('Coverage', r.coverage, '15%')}
+        ${r.pitch != null ? bar('Pitch', r.pitch, pct(r.weights.pitch)) : ''}
+        ${r.words != null ? bar('Words', r.words, pct(r.weights.words)) : ''}
+        ${bar('Timing', r.timing, pct(r.weights.timing))}
+        ${bar('Coverage', r.coverage, pct(r.weights.coverage))}
         <div class="sc-more">
         <p class="sc-facts">
           ${r.bestStreak >= 2 ? `Longest streak: ${r.bestStreak} lines` : ''}
@@ -391,7 +659,7 @@ export class SingView {
         </p>
         ${r.bestLine ? `<p class="sc-line"><span>Best line</span>${lineText(r.bestLine)}</p>` : ''}
         ${r.worstLine ? `<p class="sc-line"><span>Practise</span>${lineText(r.worstLine)}</p>` : ''}
-        ${this.melody.source !== 'stems' ? '<p class="hint">Approximate score: this song has not been split with Demucs yet.</p>' : ''}
+        ${!['stems', 'karaoke'].includes(this.melody.source) ? '<p class="hint">Approximate score: this song has not been split with Demucs yet.</p>' : ''}
         <div class="sc-actions">
           <button class="btn primary" data-act="again">Sing again</button>
           <button class="btn" data-act="library">Library</button>
@@ -423,7 +691,8 @@ export class SingView {
   }
 
   drawLane(t) {
-    const show = this.scoringActive && this.mic.settings.lane;
+    // Without a melody (a karaoke track whose melody isn't found yet) the lane shows your voice only.
+    const show = this.scoringActive && this.mic.settings.lane && (this.notes.length > 0 || this.scorer?.pitched === false);
     this.lane.hidden = !show;
     this.root.classList.toggle('with-lane', show);
     if (!show || !this.laneCtx) return;
@@ -451,7 +720,7 @@ export class SingView {
       g.rect(xa, 0, Math.max(0, xb - xa), h);
       g.clip();
       g.fillStyle = l.start <= t && t < l.end ? 'rgba(255,255,255,0.75)' : 'rgba(255,255,255,0.35)';
-      g.fillText(l.text, xa + 2, h - 4);
+      g.fillText(l.show ?? l.text, xa + 2, h - 4);
       g.restore();
     }
     // Reference notes; their thickness shows how close you must sing on this difficulty.
@@ -469,16 +738,17 @@ export class SingView {
     // Singer's trail, folded to the octave of the reference
     const s = this.scorer;
     if (s) {
-      const hop = this.melody.hop;
+      const hop = s.hop;
       const a = Math.max(0, Math.floor(x0 / hop));
       const b = Math.min(s.n - 1, Math.floor((this.lastSongT ?? t) / hop));
       for (let i = a; i <= b; i++) {
         const v = s.sung[i];
         if (!(v > 0)) continue;
-        const target = s.ref[i] > 0 ? s.ref[i] : this.laneCenter;
+        const hasRef = s.pitched && s.ref[i] > 0;
+        const target = hasRef ? s.ref[i] : this.laneCenter;
         let f = v - s.keyShift;
         f -= 12 * Math.round((f - target) / 12);
-        const good = s.ref[i] > 0 && pitchCredit(v, s.ref[i], s.keyShift, s.level) >= 0.5;
+        const good = !s.pitched || (hasRef && pitchCredit(v, s.ref[i], s.keyShift, s.level) >= 0.5);
         g.fillStyle = good ? accent : 'rgba(255,120,120,0.85)';
         g.beginPath();
         g.arc(X(i * hop), Y(f), 3.2, 0, Math.PI * 2);
@@ -508,11 +778,18 @@ export class SingView {
     tick();
   }
 
-  setVocal(v) {
-    this.engine.vocal = v;
-    this.$('.vocal').value = v;
-    prefs.set('vocal', v);
+  setVocal(level) {
+    this.engine.vocal = Math.round(Math.max(0, Math.min(1, level)) * 1000) / 1000;
+    this.$('.vocal').value = Math.sqrt(this.engine.vocal);
+    prefs.set('vocalLevel', this.engine.vocal);
     this.paintLevels();
+  }
+
+  /** Arrow keys: 1% steps up to 10%, 5% steps above. */
+  stepVocal(dir) {
+    const v = this.engine.vocal;
+    const step = (dir > 0 ? v < 0.095 : v <= 0.105) ? 0.01 : 0.05;
+    this.setVocal(Math.round((v + dir * step) * 100) / 100);
   }
 
   paintLevels() {
@@ -525,18 +802,50 @@ export class SingView {
     b.textContent = this.engine.playing ? '❚❚' : '▶';
     b.setAttribute('aria-label', this.engine.playing ? 'Pause (Space)' : 'Play (Space)');
     this.root.classList.toggle('playing', this.engine.playing);
-    if (this.engine.playing) { this.root.classList.remove('ended'); this.hideScoreCard(); }
+    if (this.engine.playing) { this.root.classList.remove('ended'); this.hideScoreCard(); this.nextUp.cancel(); }
     this.wake();
+  }
+
+  /**
+   * Put the lyrics on screen. Korean (Hangul) is shown romanized unless chosen otherwise; scoring
+   * and Whisper's word check keep using the lyrics as written.
+   */
+  showLyrics() {
+    const korean = !!this.parsed?.lines.some((l) => hasHangul(l.text));
+    const hangul = prefs.get('koreanScript', 'roman') === 'hangul';
+    this.shown = korean && !hangul ? romanizeLyrics(this.parsed) : this.parsed;
+    this.stage.setLyrics(this.shown, this.songCard());
+    const b = this.$('.script-btn');
+    b.hidden = !korean;
+    b.textContent = hangul ? 'Romanized' : '한글';
+    b.title = hangul ? 'Show the Korean lyrics romanized (in Latin letters)' : 'Show the Korean lyrics in Hangul';
+    b.setAttribute('aria-label', b.title);
+  }
+
+  toggleScript() {
+    prefs.set('koreanScript', prefs.get('koreanScript', 'roman') === 'hangul' ? 'roman' : 'hangul');
+    this.showLyrics();
+    if (!this.engine.playing) this.resetScore(); // the lane's words too
+    else this.laneLines.forEach((l) => { l.show = this.shown.lines[l.index]?.text ?? l.text; });
+  }
+
+  songCard() {
+    const s = this.song;
+    return { title: s.title, artist: s.artist, album: s.album, year: s.year, cover: s.coverUrl };
   }
 
   /** While the lyrics are being synced in the background, show it and swap them in when done. */
   watchSync() {
     clearTimeout(this.syncTimer);
+    if (this.song?.kind === 'karaoke') return this.watchMelody(); // timed from the original instead
     const s = this.song?.sync || {};
     const busy = s.state === 'queued' || s.state === 'running';
     const tag = this.$('.sync-tag');
     tag.hidden = !busy;
-    tag.textContent = s.state === 'running' && s.stage ? `Syncing lyrics: ${s.stage}…` : 'Syncing lyrics…';
+    const prog = syncProgress(s);
+    tag.textContent = prog ? `Syncing lyrics ${prog.pct}%` : 'Syncing lyrics…';
+    tag.title = `Whisper is timing the lyrics to this recording${prog?.left ? ` (${prog.left})` : ''}. They will update by themselves.`;
+    tag.style.setProperty('--p', `${prog?.pct ?? 0}%`);
     if (!busy) return;
     const id = this.song.id;
     this.syncTimer = setTimeout(async () => {
@@ -548,26 +857,57 @@ export class SingView {
         this.song.offset = fresh.offset || 0;
         this.offsetDirty = false;
         this.parsed = parseLrc(fresh.lyrics);
-        this.stage.setLyrics(this.parsed, { title: this.song.title, artist: this.song.artist });
+        this.showLyrics();
         this.paintOffset();
         if (this.melody && !this.engine.playing) this.resetScore();
         toast('Lyrics synced to this recording');
       }
       this.watchSync();
-    }, 4000);
+    }, 3000);
   }
 
   nudgeOffset(d) {
+    this.setOffset((this.song.offset || 0) + d);
+  }
+
+  /** Move all the lyrics: positive shows them earlier, negative later (a track that starts late). */
+  setOffset(v) {
+    if (!this.song) return;
     this.offsetDirty = true;
-    this.song.offset = Math.round(((this.song.offset || 0) + d) * 10) / 10;
+    this.song.offset = Math.round(Math.max(-30, Math.min(30, v)) * 10) / 10;
     this.paintOffset();
     clearTimeout(this.saveTimer);
     this.saveTimer = setTimeout(() => this.flushOffset(), 800);
   }
 
+  /**
+   * "This line starts now": shift every lyric so the line nearest the current lyric time (within
+   * 15 s) starts at this moment of the track. Handy for a karaoke video with a long silent lead-in.
+   */
+  lineStartsNow() {
+    if (!this.parsed?.synced) { toast('These lyrics have no timing to move'); return; }
+    const t = this.engine.currentTime;
+    const lyricT = t + (this.song.offset || 0);
+    let best = null;
+    for (const l of this.parsed.lines) {
+      if (!l.text || l.time == null) continue;
+      if (best == null || Math.abs(l.time - lyricT) < Math.abs(best.time - lyricT)) best = l;
+    }
+    if (!best || Math.abs(best.time - lyricT) > 15) { toast('No lyric line near here: play to where a line starts'); return; }
+    this.setOffset(best.time - t);
+    const shown = this.shown?.lines[this.parsed.lines.indexOf(best)]?.text || best.text;
+    toast(`“${shown.length > 40 ? shown.slice(0, 40) + '…' : shown}” now starts here`);
+  }
+
   flushOffset() {
     clearTimeout(this.saveTimer);
-    if (this.melody && !this.engine.playing) this.resetScore(); // move the lane with the lyrics
+    // Move the lane and the scored lines with the lyrics. While playing, only before the first
+    // sung line, so a score already under way is not thrown away.
+    const firstLyric = this.parsed?.lines.find((l) => l.text && l.time != null)?.time;
+    const firstNew = firstLyric == null ? Infinity : firstLyric - (this.song.offset || 0);
+    const firstOld = this.laneLines?.[0]?.start ?? Infinity;
+    const early = this.engine.currentTime < Math.min(firstNew, firstOld) - 0.5;
+    if (this.melody && (!this.engine.playing || early)) this.resetScore();
     // Only when changed here, so an offset reset by a background sync is not undone.
     if (this.song && this.offsetDirty) api.update(this.song.id, { offset: this.song.offset || 0 }).catch(() => {});
     this.offsetDirty = false;
@@ -575,7 +915,9 @@ export class SingView {
 
   paintOffset() {
     const o = this.song?.offset || 0;
-    this.$('.off-out').textContent = `${o > 0 ? '+' : ''}${o.toFixed(1)}s`;
+    const input = this.$('.off-in');
+    if (document.activeElement !== input) input.value = o.toFixed(1);
+    input.classList.toggle('moved', o !== 0);
   }
 
   async toggleMicPanel() {
@@ -598,6 +940,9 @@ export class SingView {
       : 'Pick your USB mic. Music from the speakers is filtered out of the mic. With headphones you can also hear yourself with echo.';
     this.$('.opt-scoring').checked = s.scoring;
     this.$('.opt-lane').checked = s.lane;
+    this.$('.opt-words').checked = s.words !== false;
+    this.$('.opt-words-wrap').hidden = !this.wordsAvailable;
+    this.armWords();
     this.root.querySelectorAll('[data-level]').forEach((b) => {
       const on = b.dataset.level === s.level;
       b.classList.toggle('on', on);
@@ -659,15 +1004,18 @@ export class SingView {
   }
 
   key(e) {
-    if (e.target.closest('input[type="text"], input[type="search"], textarea, select')) return;
+    if (e.target.closest('input[type="text"], input[type="search"], input[type="number"], textarea, select')) return;
     const k = e.key;
     if (k === ' ' || k === 'k') { e.preventDefault(); this.engine.toggle(); }
     else if (k === 'ArrowLeft') { e.preventDefault(); this.engine.seek(this.engine.currentTime - 5); }
     else if (k === 'ArrowRight') { e.preventDefault(); this.engine.seek(this.engine.currentTime + 5); }
-    else if (k === 'ArrowUp') { e.preventDefault(); this.setVocal(Math.min(1, +(this.engine.vocal + 0.05).toFixed(2))); }
-    else if (k === 'ArrowDown') { e.preventDefault(); this.setVocal(Math.max(0, +(this.engine.vocal - 0.05).toFixed(2))); }
+    else if (k === 'ArrowUp') { e.preventDefault(); this.stepVocal(1); }
+    else if (k === 'ArrowDown') { e.preventDefault(); this.stepVocal(-1); }
     else if (k === '[') this.nudgeOffset(0.1);
     else if (k === ']') this.nudgeOffset(-0.1);
+    else if (k === '{') this.nudgeOffset(1);
+    else if (k === '}') this.nudgeOffset(-1);
+    else if (k === 'n' || k === 'N') this.lineStartsNow();
     else if (k === 'f' || k === 'F') toggleFullscreen();
     else if (k === 'Home') { this.engine.seek(0); this.resetScore(); }
     else if (k === 'Escape' && !this.$('.score-card').hidden) this.hideScoreCard();
@@ -691,3 +1039,4 @@ function toggleFullscreen() {
   if (document.fullscreenElement) document.exitFullscreen();
   else document.documentElement.requestFullscreen().catch(() => {});
 }
+

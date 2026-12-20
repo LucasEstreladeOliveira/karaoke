@@ -80,7 +80,7 @@ impl KaraokeApp {
                                             .min_size(vec2(42.0, 42.0))
                                             .corner_radius(21),
                                     );
-                                    if play.clicked() {
+                                    if play.clicked() && s.playable() {
                                         action = Some((s.id.clone(), "sing"));
                                     }
                                     ui.vertical(|ui| {
@@ -102,7 +102,7 @@ impl KaraokeApp {
                                             action = Some((s.id.clone(), if armed { "delete" } else { "arm" }));
                                         }
                                         let st = s.stems.state.as_str();
-                                        if self.sep.available() && (st == "none" || st == "error" || st.is_empty()) {
+                                        if !s.is_karaoke() && self.sep.available() && (st == "none" || st == "error" || st.is_empty()) {
                                             let label = if st == "error" { "Retry split" } else { "Split vocals" };
                                             if ui.add(egui::Button::new(label).frame(false)).clicked() {
                                                 action = Some((s.id.clone(), "split"));
@@ -124,6 +124,11 @@ impl KaraokeApp {
                                             LyricsState::None => self.tag(ui, "No lyrics", t.warn),
                                         }
                                         match st {
+                                            _ if s.is_karaoke() => match s.fetch_state() {
+                                                Some("done") => self.tag(ui, "Karaoke track", t.ok),
+                                                Some("error") => self.tag(ui, "Download failed", t.err),
+                                                _ => self.tag(ui, "Downloading", t.accent),
+                                            },
                                             "done" => self.tag(ui, "Studio stems", t.ok),
                                             "running" => self.tag(ui, &format!("Separating {}%", s.stems.progress.unwrap_or(0)), t.accent),
                                             "queued" => self.tag(ui, "Queued", t.accent),

@@ -5,7 +5,9 @@ use serde::{Deserialize, Serialize};
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct Settings {
-    pub vocal: f32,
+    /// Guide vocal level, the gain itself (0.03 = 3%). Older files stored a slider position as
+    /// "vocal"; that key is ignored so they start at the new default.
+    pub vocal_level: f32,
     pub music: f32,
     pub output_device: Option<String>,
     pub low_latency: bool,
@@ -23,12 +25,14 @@ pub struct Settings {
     /// Difficulty: easy, medium, hard or expert.
     pub level: String,
     pub delay_ms: f32,
+    /// Korean lyrics in Hangul instead of romanized (Latin letters, the default).
+    pub korean_hangul: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            vocal: 0.1,
+            vocal_level: 0.03,
             music: 1.0,
             output_device: None,
             low_latency: false,
@@ -43,6 +47,7 @@ impl Default for Settings {
             lane: true,
             level: "medium".into(),
             delay_ms: 0.0,
+            korean_hangul: false,
         }
     }
 }
