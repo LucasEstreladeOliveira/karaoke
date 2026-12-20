@@ -661,11 +661,11 @@ async function handleApi(req, res, url) {
 
   // ---------- Party queue (host side; guests use the party's own server, see party.mjs) ----------
   if (parts[0] === 'party' && !parts[1]) {
-    if (req.method === 'GET') return send(res, 200, party.view());
+    if (req.method === 'GET') return send(res, 200, await party.view());
     if (req.method === 'POST') {
       const body = await readJson(req);
       if (typeof body.on === 'boolean') await party.setOn(body.on);
-      return send(res, 200, party.view());
+      return send(res, 200, await party.view());
     }
   }
   if (parts[0] === 'party' && parts[1] === 'qr' && req.method === 'GET') {
@@ -675,15 +675,15 @@ async function handleApi(req, res, url) {
   }
   if (parts[0] === 'queue') {
     const item = parts[1];
-    if (!item && req.method === 'GET') return send(res, 200, party.view());
+    if (!item && req.method === 'GET') return send(res, 200, await party.view());
     if (!item && req.method === 'POST') {
       const body = await readJson(req);
       await party.add({ songId: String(body.songId || ''), name: body.name });
-      return send(res, 201, party.view());
+      return send(res, 201, await party.view());
     }
-    if (item && !parts[2] && req.method === 'DELETE') { await party.remove(item); return send(res, 200, party.view()); }
-    if (item && parts[2] === 'move' && req.method === 'POST') { await party.move(item, (await readJson(req)).index); return send(res, 200, party.view()); }
-    if (item && parts[2] === 'start' && req.method === 'POST') { const it = await party.start(item); return send(res, 200, { ...party.view(), started: it }); }
+    if (item && !parts[2] && req.method === 'DELETE') { await party.remove(item); return send(res, 200, await party.view()); }
+    if (item && parts[2] === 'move' && req.method === 'POST') { await party.move(item, (await readJson(req)).index); return send(res, 200, await party.view()); }
+    if (item && parts[2] === 'start' && req.method === 'POST') { const it = await party.start(item); return send(res, 200, { ...(await party.view()), started: it }); }
     return send(res, 405, { error: 'Method not allowed' });
   }
 
@@ -715,23 +715,10 @@ async function handleApi(req, res, url) {
   // /api/find?q=…: which song is meant, and karaoke videos of the likeliest one.
   // /api/find/videos?title=…&artist=…&duration=…: karaoke videos of a given song.
   if (parts[0] === 'find' && req.method === 'GET') {
-    if (!findYtDlp()) return send(res, 409, { error: 'yt-dlp is not installed. Run scripts/install-ytdlp.sh, then try again.' });
-    try {
-      let songs = [], want;
-      if (parts[1] === 'videos') {
-        want = { title: url.searchParams.get('title') || '', artist: url.searchParams.get('artist') || '', duration: Number(url.searchParams.get('duration')) || null };
-        if (!want.title) return send(res, 400, { error: 'Give the song title' });
-      } else {
-        const q = (url.searchParams.get('q') || '').trim().slice(0, 200);
-        if (!q) return send(res, 400, { error: 'Type a song name' });
-        songs = await identifySong(q);
-        want = songs[0] || { title: q, artist: '', duration: null };
-      }
-      const videos = rankVideos(await searchVideos(`${want.artist} ${want.title} karaoke`.trim()), want).slice(0, 8);
-      return send(res, 200, { songs, song: want, videos, best: videos[0]?.score >= GOOD_ENOUGH ? videos[0].id : null });
-    } catch (e) {
-      return send(res, 502, { error: `YouTube search failed: ${e.message}` });
-    }
+    const r = await findKaraoke(parts[1] === 'videos'
+      ? { title: url.searchParams.get('title'), artist: url.searchParams.get('artist'), duration: url.searchParams.get('duration') }
+      : { q: url.searchParams.get('q') });
+    return send(res, 200, r);
   }
 
   // /api/words/warm: start Whisper's server now, so the first sung line isn't slow.
@@ -914,17 +901,49 @@ async function handleApi(req, res, url) {
 const fetching = new Map(); // song id → AbortController of its running download
 
 async function createKaraoke(req, res) {
-  if (!findYtDlp()) return send(res, 409, { error: 'yt-dlp is not installed. Run scripts/install-ytdlp.sh, then try again.' });
-  const b = await readJson(req, 100_000);
+  const r = await addKaraokeSong(await readJson(req, 100_000));
+  return send(res, r.duplicate ? 200 : 201, r.duplicate ? { ...r.song, duplicate: true } : r.song);
+}
+
+/**
+ * Search YouTube for karaoke versions: { q } (a song name: iTunes says which song first) or
+ * { title, artist, duration } (a song already picked). Returns { songs, song, videos, best }.
+ * Used by the library and by the party guest page.
+ */
+async function findKaraoke({ q, title, artist, duration }) {
+  if (!findYtDlp()) throw httpError(409, 'yt-dlp is not installed. Run scripts/install-ytdlp.sh, then try again.');
+  let songs = [], want;
+  if (q == null) {
+    want = { title: String(title || '').trim().slice(0, 200), artist: String(artist || '').trim().slice(0, 200), duration: Number(duration) || null };
+    if (!want.title) throw httpError(400, 'Give the song title');
+  } else {
+    q = String(q).trim().slice(0, 200);
+    if (!q) throw httpError(400, 'Type a song name');
+    try { songs = await identifySong(q); } catch { songs = []; }
+    want = songs[0] || { title: q, artist: '', duration: null };
+  }
+  try {
+    const videos = rankVideos(await searchVideos(`${want.artist} ${want.title} karaoke`.trim()), want).slice(0, 8);
+    return { songs, song: want, videos, best: videos[0]?.score >= GOOD_ENOUGH ? videos[0].id : null };
+  } catch (e) {
+    throw httpError(502, `YouTube search failed: ${e.message}`);
+  }
+}
+
+/**
+ * Add a karaoke video as a song and start downloading it. Returns { song, duplicate }: the same
+ * video twice is the same song. Used by the library and by the party guest page.
+ */
+async function addKaraokeSong(b) {
+  if (!findYtDlp()) throw httpError(409, 'yt-dlp is not installed. Run scripts/install-ytdlp.sh, then try again.');
   const str = (v, n = 200) => (typeof v === 'string' ? v.trim().slice(0, n) : '');
   const videoId = str(b.videoId, 20);
-  if (!/^[\w-]{11}$/.test(videoId)) return send(res, 400, { error: 'Not a YouTube video' });
+  if (!/^[\w-]{11}$/.test(videoId)) throw httpError(400, 'Not a YouTube video');
   const title = str(b.title) || 'Untitled';
   const artist = str(b.artist);
 
-  // The same video twice is the same song.
   for (const s of await listSongs()) {
-    if (s.source?.videoId === videoId) return send(res, 200, { ...s, duplicate: true });
+    if (s.source?.videoId === videoId) return { song: s, duplicate: true };
   }
 
   const id = `${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`;
@@ -947,7 +966,11 @@ async function createKaraoke(req, res) {
   if (Number(b.videoDuration) > 0) meta.duration = Math.round(Number(b.videoDuration));
   await writeMeta(meta);
   fetchKaraoke(id);
-  return send(res, 201, publicSong(meta, ''));
+  return { song: publicSong(meta, ''), duplicate: false };
+}
+
+function httpError(status, message) {
+  return Object.assign(new Error(message), { status });
 }
 
 function setFetch(id, patch) {
@@ -1358,6 +1381,13 @@ const party = new Party({
   port: Number(process.env.KARAOKE_PARTY_PORT) || PORT + 1,
   webDir: WEB,
   songs: listSongs,
+  song: async (id) => {
+    if (!validId(id)) return null;
+    try { return publicSong(await readMeta(id), await readLyrics(id)); } catch { return null; }
+  },
+  find: findKaraoke,
+  addKaraoke: async (body) => addKaraokeSong(body),
+  youtube: () => !!findYtDlp(),
   coverFile: async (id) => {
     if (!validId(id)) return null;
     try {

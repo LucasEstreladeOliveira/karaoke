@@ -50,7 +50,8 @@ export class PartyPanel {
     clearTimeout(this.timer);
     try {
       const s = await api.party();
-      if (!this.state || s.rev !== this.state.rev || s.on !== this.state.on) { this.state = s; this.render(); }
+      const json = JSON.stringify(s);
+      if (json !== this.json) { this.state = s; this.json = json; this.render(); }
     } catch { /* the library shows server errors */ }
     this.timer = setTimeout(() => this.poll(), 3000);
   }
@@ -62,10 +63,18 @@ export class PartyPanel {
     this.button.textContent = s.on ? `Party${items.length ? ` · ${items.length}` : ''}` : 'Party';
     this.button.classList.toggle('on', s.on);
 
-    // Up next, above the songs (also with the panel closed).
-    const next = items[0];
-    this.banner.hidden = !next;
-    if (next) {
+    // Up next, above the songs (also with the panel closed): the first song that can be sung.
+    // One a guest just added from YouTube may still be downloading: it's passed over until ready.
+    const next = items.find((i) => i.ready);
+    const waiting = !next && items.find((i) => !i.failed);
+    this.banner.hidden = !next && !waiting;
+    if (waiting) {
+      this.banner.innerHTML = `
+        <span class="un-label">Up next</span>
+        <span class="un-song"><b>${esc(waiting.title)}</b>${waiting.artist ? ` · ${esc(waiting.artist)}` : ''}</span>
+        <span class="un-name">${esc(waiting.name)}</span>
+        <span class="tag busy">${esc(waiting.status)}</span>`;
+    } else if (next) {
       this.banner.innerHTML = `
         <span class="un-label">Up next</span>
         <span class="un-song"><b>${esc(next.title)}</b>${next.artist ? ` · ${esc(next.artist)}` : ''}</span>
@@ -111,10 +120,11 @@ export class PartyPanel {
             <li>
               <span class="pq-place">${k + 1}</span>
               <span class="pq-text"><b>${esc(i.title)}</b><small>${esc(i.name)}${i.artist ? ` · ${esc(i.artist)}` : ''}</small></span>
+              ${i.ready ? '' : `<span class="tag ${i.failed ? 'err' : 'busy'}">${esc(i.status)}</span>`}
               <button class="btn mini" data-party="up" data-item="${esc(i.id)}" data-index="${k - 1}" title="Move up" aria-label="Move up" ${k === 0 ? 'disabled' : ''}>↑</button>
               <button class="btn mini" data-party="down" data-item="${esc(i.id)}" data-index="${k + 1}" title="Move down" aria-label="Move down" ${k === items.length - 1 ? 'disabled' : ''}>↓</button>
               <button class="btn mini danger" data-party="remove" data-item="${esc(i.id)}" title="Remove from the queue" aria-label="Remove from the queue">✕</button>
-              <button class="btn" data-party="start" data-item="${esc(i.id)}">Sing</button>
+              <button class="btn" data-party="start" data-item="${esc(i.id)}" ${i.ready ? '' : 'disabled'}>Sing</button>
             </li>`).join('')}
         </ol>
       </div>`;
@@ -128,6 +138,7 @@ export class PartyPanel {
     try {
       if (act === 'on' || act === 'off') {
         this.state = await api.setParty(act === 'on');
+        this.json = '';
         if (act === 'on' && !this.state.on) toast(`Could not open the guest page: ${this.state.error}`, 'error');
       } else if (act === 'up' || act === 'down') this.state = await api.queueMove(id, Number(b.dataset.index));
       else if (act === 'remove') this.state = await api.queueRemove(id);
@@ -165,11 +176,13 @@ export class NextUp {
     let s;
     try { s = await api.party(); } catch { return; }
     this.state = s;
-    this.item = s.items?.[0] || null;
-    if (!this.item && !s.on) return;
+    this.item = s.items?.find((i) => i.ready) || null;
+    this.pending = !this.item && s.items?.find((i) => !i.failed) || null;
+    if (!this.item && !this.pending && !s.on) return;
     this.left = this.item ? (scoring ? 20 : 10) : 0;
     this.render();
     if (this.item) this.tick();
+    else if (this.pending) this.waitTimer = setTimeout(() => this.songEnded({ scoring: false }), 3000); // still downloading
   }
 
   tick() {
@@ -184,7 +197,14 @@ export class NextUp {
   render() {
     const s = this.state, i = this.item;
     const qr = s?.on && s.url ? `<div class="nu-qr"><img src="${qrSrc(s)}" alt="QR code to add songs" width="96" height="96"><span>Add a song:<br>scan with your phone</span></div>` : '';
-    this.el.innerHTML = i ? `
+    const p = this.pending;
+    this.el.innerHTML = !i && p ? `
+      <div class="nu-main">
+        <span class="nu-label">Next, when it's ready</span>
+        <span class="nu-song"><b>${esc(p.title)}</b>${p.artist ? ` · ${esc(p.artist)}` : ''}</span>
+        <span class="nu-name">${esc(p.name)} · ${esc(p.status)}</span>
+        <div class="nu-actions"><button class="btn ghost" data-nu="close">Close</button></div>
+      </div>${qr}` : i ? `
       <div class="nu-main">
         <span class="nu-label">Next${this.left > 0 ? ` in <b class="nu-count">${this.left}</b>` : ''}</span>
         <span class="nu-song"><b>${esc(i.title)}</b>${i.artist ? ` · ${esc(i.artist)}` : ''}</span>
@@ -224,8 +244,10 @@ export class NextUp {
 
   cancel() {
     clearTimeout(this.timer);
+    clearTimeout(this.waitTimer);
     this.timer = null;
     this.item = null;
+    this.pending = null;
     this.el.hidden = true;
   }
 }

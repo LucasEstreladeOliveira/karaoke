@@ -33,6 +33,17 @@
     <input class="search" type="search" placeholder="Search songs or artists" aria-label="Search songs or artists" enterkeyhint="search">
     <ul class="songs"></ul>
     <p class="songs-empty" hidden>No songs match.</p>
+    <button class="btn find-this" hidden></button>
+  </section>
+
+  <section class="finder" hidden>
+    <h2>Find a karaoke version</h2>
+    <p class="find-intro">Not in the list? Find any song on YouTube: it's downloaded to the karaoke computer and added to the queue under your name.</p>
+    <form class="find-form">
+      <input class="find-q" type="search" placeholder="Song name, and the artist if you know it" aria-label="Song name" autocomplete="off" enterkeyhint="search">
+      <button class="btn add" type="submit">Find karaoke</button>
+    </form>
+    <div class="find-out"></div>
   </section>
 
   <p class="offline" hidden>Can't reach the karaoke computer. Is party mode still on, and are you on the same Wi-Fi?</p>

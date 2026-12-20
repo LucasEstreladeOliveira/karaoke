@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { Party, lanAddress } from '../server/party.mjs';
+import { Party, lanAddress, readiness } from '../server/party.mjs';
 import { qrMatrix, qrSvg } from '../server/qr.mjs';
 
 const WEB = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..', 'web');
@@ -15,10 +15,10 @@ const SONGS = [
   { id: 'song-dddddd', title: 'Still downloading', artist: '', lyricsState: 'plain', kind: 'karaoke', fetch: { state: 'running' }, coverUrl: null },
 ];
 
-async function makeParty(port = 0) {
+async function makeParty(port = 0, extra = {}) {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'party-test-'));
   const file = path.join(dir, '.party.json');
-  const party = new Party({ file, port, webDir: WEB, songs: async () => SONGS, coverFile: async () => null });
+  const party = new Party({ file, port, webDir: WEB, songs: async () => SONGS, coverFile: async () => null, ...extra });
   return { party, file, dir };
 }
 
@@ -37,9 +37,9 @@ test('queue rules: names, three per phone, only your own can be taken back', asy
   await party.add({ songId: 'song-bbbbbb', name: 'Ana', guest: A });
   await party.add({ songId: 'song-aaaaaa', name: 'Ana', guest: A });
   await assert.rejects(party.add({ songId: 'song-aaaaaa', name: 'Ana', guest: A }), /3 songs waiting/);
-  const v = party.view(A);
+  const v = await party.view(A);
   assert.deepEqual(v.items.map((i) => [i.place, i.name, i.mine]), [[1, 'Ana', true], [2, 'Bruno', false], [3, 'Ana', true], [4, 'Ana', true]]);
-  assert.ok(!JSON.stringify(party.view()).includes(A), 'phone ids never leave the server');
+  assert.ok(!JSON.stringify(await party.view()).includes(A), 'phone ids never leave the server');
   await assert.rejects(party.remove(v.items[0].id, B), /your own/);
   await party.remove(v.items[0].id, A);
   assert.equal(party.items.length, 3);
@@ -110,4 +110,54 @@ test('QR codes: the right size for the text, finder patterns, and an SVG', () =>
   assert.ok(finder(0, 0) && finder(m.length - 7, 0) && finder(0, m.length - 7));
   assert.ok(m[m.length - 8][8], 'the dark module');
   assert.match(qrSvg('hi'), /^<svg[^>]+viewBox="0 0 29 29"/);
+});
+
+test('readiness: downloading, failed, no lyrics, ready', () => {
+  assert.deepEqual(readiness(SONGS[0]), { ready: true });
+  assert.equal(readiness(SONGS[3]).ready, false);
+  assert.match(readiness(SONGS[3]).status, /Downloading 0%/);
+  assert.equal(readiness({ ...SONGS[0], fetch: { state: 'error' } }).failed, true);
+  assert.equal(readiness(SONGS[2]).status, 'No lyrics found');
+  assert.equal(readiness(null).failed, true);
+});
+
+test('guests find a karaoke version and add it: it is queued while downloading, and can\'t start until ready', async () => {
+  const library = [...SONGS];
+  let searches = 0;
+  const { party } = await makeParty(0, {
+    songs: async () => library,
+    youtube: () => true,
+    find: async ({ q }) => { searches++; return { songs: [], song: { title: q, artist: '' }, videos: [{ id: 'abcdefghijk', title: `${q} karaoke`, score: 12 }], best: 'abcdefghijk' }; },
+    addKaraoke: async (b) => {
+      const s = { id: 'new-eeeeee', title: b.title, artist: b.artist || '', lyricsState: 'none', kind: 'karaoke', fetch: { state: 'running', progress: 40 }, source: { videoId: b.videoId } };
+      library.push(s);
+      return { song: s, duplicate: false };
+    },
+  });
+  await party.setOn(true);
+  try {
+    const base = `http://127.0.0.1:${party.server.address().port}`;
+    const H = { 'X-Guest': A, 'Content-Type': 'application/json' };
+    assert.equal((await fetch(`${base}/finder.js`)).status, 200);
+    const found = await (await fetch(`${base}/api/find?q=Evid%C3%AAncias`, { headers: H })).json();
+    assert.equal(found.best, 'abcdefghijk');
+    assert.equal((await fetch(`${base}/api/find?q=x`)).status, 400, 'needs the phone id');
+    const noName = await fetch(`${base}/api/songs/karaoke`, { method: 'POST', headers: H, body: JSON.stringify({ videoId: 'abcdefghijk', title: 'Evidências' }) });
+    assert.equal(noName.status, 400);
+    const r = await fetch(`${base}/api/songs/karaoke`, { method: 'POST', headers: H, body: JSON.stringify({ videoId: 'abcdefghijk', title: 'Evidências', name: 'Ana' }) });
+    assert.equal(r.status, 201);
+    const v = await r.json();
+    const item = v.items.find((i) => i.id === v.added);
+    assert.deepEqual([item.title, item.name, item.mine, item.ready, item.status], ['Evidências', 'Ana', true, false, 'Downloading 40%']);
+    await assert.rejects(party.start(item.id), /can't be sung yet/);
+    library[library.length - 1] = { ...library.at(-1), lyricsState: 'synced', fetch: { state: 'done' } };
+    assert.equal((await party.view()).items[0].ready, true);
+    assert.equal((await party.start(item.id)).songId, 'new-eeeeee');
+    // Searches are limited per phone.
+    let limited = 0;
+    for (let k = 0; k < 16; k++) if ((await fetch(`${base}/api/find?q=a${k}`, { headers: H })).status === 429) limited++;
+    assert.ok(limited >= 1, 'too many searches are refused');
+  } finally {
+    await party.setOn(false);
+  }
 });

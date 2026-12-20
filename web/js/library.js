@@ -3,6 +3,7 @@
 
 import { api, esc, fmtTime, toast, syncProgress, jobLabel } from './api.js';
 import { PartyPanel } from './party.js';
+import { renderFound, karaokeBody, LOOKING, noteHtml } from './finder.js';
 
 /** Lower case without accents, for searching: "Lilás" → "lilas". */
 const fold = (s) => String(s ?? '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
@@ -239,14 +240,14 @@ export class Library {
       return;
     }
     const ticket = (this.findTicket = (this.findTicket || 0) + 1);
-    this.findOut.innerHTML = '<p class="find-note">Looking for karaoke versions…</p>';
+    this.findOut.innerHTML = LOOKING;
     try {
       const r = await api.findSong(q);
       if (ticket !== this.findTicket) return;
       this.found = r;
       this.renderFound();
     } catch (e) {
-      if (ticket === this.findTicket) this.findOut.innerHTML = `<p class="find-note err">${esc(e.message)}</p>`;
+      if (ticket === this.findTicket) this.findOut.innerHTML = noteHtml(e.message, true);
     }
   }
 
@@ -267,28 +268,7 @@ export class Library {
   }
 
   renderFound() {
-    const { songs = [], song, videos = [], best, loading, error } = this.found;
-    const same = (a, b) => fold(a.title) === fold(b.title) && fold(a.artist) === fold(b.artist);
-    const which = songs.length > 1 ? `
-      <div class="find-which"><span>Which song?</span>${songs.map((s, i) => `
-        <button class="chip${same(s, song) ? ' on' : ''}" data-song="${i}" aria-pressed="${same(s, song)}">${esc(s.title)} <small>${esc(s.artist)}${s.year ? ` · ${esc(s.year)}` : ''}</small></button>`).join('')}
-      </div>` : '';
-    const head = `<p class="find-song">${song.cover ? `<img src="${esc(song.cover)}" alt="">` : ''}<span><b>${esc(song.title)}</b>${song.artist ? ` · ${esc(song.artist)}` : ''}${song.duration ? ` · ${fmtTime(song.duration)}` : ''}</span></p>`;
-    const list = loading ? '<p class="find-note">Looking for karaoke versions…</p>'
-      : error ? `<p class="find-note err">${esc(error)}</p>`
-      : !videos.length ? '<p class="find-note">No karaoke versions found. Try other words, or add an audio file.</p>'
-      : `<ul class="videos">${videos.map((v) => `
-        <li class="video${v.id === best ? ' best' : ''}${v.score < 8 ? ' weak' : ''}">
-          <img src="${esc(v.thumb)}" alt="" loading="lazy">
-          <span class="v-text">
-            <span class="v-title">${esc(v.title)}</span>
-            <span class="v-meta">${esc(v.channel)} · ${fmtTime(v.duration)}${v.views ? ` · ${fmtViews(v.views)} views` : ''}</span>
-            ${v.id === best ? '<span class="tag ok">Best match</span>' : v.score < 8 ? '<span class="tag warn">May not be a karaoke track</span>' : ''}
-          </span>
-          <a class="btn ghost" href="${esc(v.url)}" target="_blank" rel="noopener">Watch</a>
-          <button class="btn${v.id === best ? ' primary' : ''}" data-video="${esc(v.id)}">Add</button>
-        </li>`).join('')}</ul>`;
-    this.findOut.innerHTML = which + head + list;
+    this.findOut.innerHTML = renderFound(this.found);
   }
 
   async onFindClick(e) {
@@ -300,10 +280,7 @@ export class Library {
     const song = this.found.song;
     b.disabled = true;
     try {
-      const r = await api.addKaraoke({
-        videoId: v.id, videoTitle: v.title, channel: v.channel, videoDuration: v.duration,
-        title: song.title, artist: song.artist, album: song.album, year: song.year, originalDuration: song.duration,
-      });
+      const r = await api.addKaraoke(karaokeBody(song, v));
       toast(r.duplicate ? `That video is already in your library as “${r.title}”` : `Adding ${song.title}: downloading the karaoke track`);
       this.toggleFinder(false);
       this.findOut.innerHTML = '';
@@ -345,10 +322,6 @@ function karaokeNote(s) {
   const whisper = t?.state === 'done' ? ` Whisper timed the lyrics on the original recording (${t.heard} of ${t.lines} lines heard).`
     : t?.reason || t?.error ? ` Whisper timing: ${t.reason || t.error}.` : '';
   return v + (t?.state === 'done' ? whisper : timed + whisper);
-}
-
-function fmtViews(n) {
-  return n >= 1e6 ? `${(n / 1e6).toFixed(n >= 1e7 ? 0 : 1)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}k` : String(n);
 }
 
 function hasFiles(e) { return [...(e.dataTransfer?.types || [])].includes('Files'); }
