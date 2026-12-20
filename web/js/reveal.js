@@ -60,15 +60,26 @@ function sounds(ctx) {
       const notes = good ? [523, 659, 784, 1047] : [392, 370, 349, 311]; // ta-da, or a sad trombone
       notes.forEach((hz, i) => tone(t + 0.12 + i * (good ? 0.11 : 0.32), hz, 0.16, good ? (i === 3 ? 0.9 : 0.2) : 0.35));
     },
+    // A song's record beaten: a bright fanfare on top of the ta-da.
+    fanfare() {
+      const t = ctx.currentTime + 0.75;
+      [523, 523, 523, 698, 880, 1047].forEach((hz, i) => tone(t + [0, 0.12, 0.24, 0.36, 0.6, 0.84][i], hz, 0.14, i === 5 ? 1.1 : 0.14, 'square'));
+    },
     stop() { out.gain.setTargetAtTime(0, ctx.currentTime, 0.05); setTimeout(() => out.disconnect(), 500); },
   };
 }
 
+/** A burst of confetti; a second burst while one is falling joins the same animation. */
 function confetti(canvas, colors) {
   const c = canvas.getContext('2d');
-  const W = (canvas.width = canvas.clientWidth * devicePixelRatio);
-  const H = (canvas.height = canvas.clientHeight * devicePixelRatio);
+  if (!canvas.bits) {
+    canvas.width = canvas.clientWidth * devicePixelRatio;
+    canvas.height = canvas.clientHeight * devicePixelRatio;
+  }
+  const W = canvas.width, H = canvas.height;
+  const t0 = performance.now();
   const bits = Array.from({ length: 160 }, () => ({
+    t0,
     x: W / 2 + (Math.random() - 0.5) * W * 0.2,
     y: H * 0.42,
     vx: (Math.random() - 0.5) * W * 0.022,
@@ -78,17 +89,19 @@ function confetti(canvas, colors) {
     s: (Math.random() * 6 + 5) * devicePixelRatio,
     color: colors[Math.floor(Math.random() * colors.length)],
   }));
-  const t0 = performance.now();
+  if (canvas.bits) { canvas.bits.push(...bits); return; }
+  canvas.bits = bits;
   const frame = (now) => {
-    const age = (now - t0) / 1000;
     c.clearRect(0, 0, W, H);
-    c.globalAlpha = Math.max(0, 1 - Math.max(0, age - 2.2) / 0.8);
-    for (const b of bits) {
+    canvas.bits = canvas.bits.filter((b) => (now - b.t0) / 1000 < 3);
+    for (const b of canvas.bits) {
+      const age = (now - b.t0) / 1000;
       b.vy += H * 0.0009;
       b.vx *= 0.99;
       b.x += b.vx;
       b.y += b.vy;
       b.r += b.vr;
+      c.globalAlpha = Math.max(0, 1 - Math.max(0, age - 2.2) / 0.8);
       c.save();
       c.translate(b.x, b.y);
       c.rotate(b.r);
@@ -96,17 +109,17 @@ function confetti(canvas, colors) {
       c.fillRect(-b.s / 2, -b.s / 4, b.s, b.s / 2);
       c.restore();
     }
-    if (age < 3 && canvas.isConnected) requestAnimationFrame(frame);
-    else c.clearRect(0, 0, W, H);
+    if (canvas.bits.length && canvas.isConnected) requestAnimationFrame(frame);
+    else { c.clearRect(0, 0, W, H); canvas.bits = null; }
   };
   requestAnimationFrame(frame);
 }
 
 /**
  * Play the reveal inside a card built by the sing view.
- * r = scorer.result(); newBest = beat the previous best.
+ * r = scorer.result(); newBest = a first or a personal best; record = beat the song's record.
  */
-export function revealScore(card, r, { ctx, newBest }) {
+export function revealScore(card, r, { ctx, newBest, record = false }) {
   const box = card.querySelector('.sc-box');
   const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
   const sfx = reduced ? null : sounds(ctx);
@@ -131,10 +144,12 @@ export function revealScore(card, r, { ctx, newBest }) {
     }
     scoreEl.textContent = String(r.score);
     stage('done');
-    if (!skipped && (r.score >= 80 || newBest)) {
+    if (!skipped && (r.score >= 80 || newBest || record)) {
       const css = getComputedStyle(document.documentElement);
       const colors = ['--accent', '--ok', '--err'].map((v) => css.getPropertyValue(v).trim()).filter(Boolean);
-      confetti(card.querySelector('.sc-confetti'), [...colors, '#8fb8ff', '#ffffff', '#c792ea']);
+      const burst = () => confetti(card.querySelector('.sc-confetti'), [...colors, '#8fb8ff', '#ffffff', '#c792ea']);
+      burst();
+      if (record) setTimeout(burst, 900); // a second burst as the record stamps in
     }
     box.querySelector('[data-act="again"]')?.focus({ preventScroll: true });
   };
@@ -193,7 +208,8 @@ export function revealScore(card, r, { ctx, newBest }) {
       await wait(45 + 230 * p * p);
     }
     if (skipped) return finish();
-    sfx?.finale(r.score >= 65);
+    sfx?.finale(r.score >= 65 || record);
+    if (record) sfx?.fanfare();
     finish();
   })();
 

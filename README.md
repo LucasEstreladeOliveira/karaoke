@@ -87,6 +87,21 @@ While you sing, each lyric line gets a rating (Perfect, Great, Good, Miss), but 
 
 The reference melody is read from the separated vocal track and cached in the song's `melody.json`.
 
+### Singers and high scores (web app)
+
+Scores are kept per singer, so they mean something across a night and across parties.
+
+1. **Who's singing?** With the mic and scoring on, opening a song asks who sings it: tap a name, or type a **New singer**. Picking someone starts the song. The last singer is remembered, so **Keep Ana** (or Enter) is enough when the same person sings again. Change it any time with the **🎤 name** button at the top, or **S**.
+2. **Every finished performance is saved** to `scores.json` in the library: singer, song, date, difficulty, the total and its parts (pitch, timing, coverage, and words when Whisper checked them).
+3. **The score reveal shows the song's top 5** at that difficulty, with this performance highlighted (or its place, like *#7*, below the five). Beating the song's record (the old #1) gets a **🏆 New record!** moment with a fanfare and extra confetti; otherwise it says if it's a first, a personal best, or what the record is.
+4. **Singer pages:** **Singers** in the library lists everyone; tap a name (there, or on the reveal's top 5) for their best scores and their place on each song's board, the songs they've sung, and their average by difficulty. Singers can be renamed (a typo merges into the right name) or deleted with their scores.
+5. **With the party queue,** a song started from the queue is sung by the guest who added it: their name is used, with no question.
+
+Boards are per difficulty: a Hard score never competes with an Easy one. Names match whatever their case or accents (*Zé* and *ze* are the same singer). Songs sung with no singer picked are saved as *Guest*.
+
+![The score reveal with the song's top 5](docs/screenshots/score-reveal-top5.jpg)
+![A singer page](docs/screenshots/singer-page.jpg)
+
 ### Without Demucs
 
 Demucs gives clean stems and exact scoring. Without it:
@@ -177,6 +192,7 @@ Environment knobs: `KARAOKE_DEMUCS` (path to the binary), `KARAOKE_DEMUCS_MODEL`
 | [ / ] | Lyrics 0.1 s earlier / later |
 | { / } | Lyrics 1 s earlier / later |
 | N | The nearest lyric line starts now (moves all the lyrics) |
+| S | Change who's singing |
 | F | Full screen |
 | Esc | Back to the library |
 

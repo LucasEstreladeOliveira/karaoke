@@ -33,6 +33,12 @@ export const api = {
   queueRemove: (item) => fetch(`/api/queue/${item}`, { method: 'DELETE' }).then(json),
   queueMove: (item, index) => fetch(`/api/queue/${item}/move`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ index }) }).then(json),
   queueStart: (item) => fetch(`/api/queue/${item}/start`, { method: 'POST' }).then(json),
+  singers: () => fetch('/api/singers').then(json),
+  chooseSinger: (name) => fetch('/api/singers', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name }) }).then(json),
+  singer: (name) => fetch(`/api/singers/${encodeURIComponent(name)}`).then(json),
+  renameSinger: (name, to) => fetch(`/api/singers/${encodeURIComponent(name)}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: to }) }).then(json),
+  removeSinger: (name) => fetch(`/api/singers/${encodeURIComponent(name)}?scores=1`, { method: 'DELETE' }).then(json),
+  saveScore: (body) => fetch('/api/scores', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }).then(json),
 
   /** Upload one audio file with progress (fetch has no upload progress, so XHR). */
   upload(file, onProgress) {

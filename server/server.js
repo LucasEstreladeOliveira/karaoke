@@ -19,6 +19,7 @@ import { findYtDlp, searchVideos, downloadAudio, identifySong, rankVideos, pickL
 import { alignFiles, warpLrc, warpMelody, decodeMono } from './align.mjs';
 import { Party } from './party.mjs';
 import { qrSvg } from './qr.mjs';
+import { Scores } from './scores.mjs';
 import { extractMelody, MELODY_ALGO } from '../web/js/pitch.js';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -684,6 +685,42 @@ async function handleApi(req, res, url) {
     if (item && !parts[2] && req.method === 'DELETE') { await party.remove(item); return send(res, 200, await party.view()); }
     if (item && parts[2] === 'move' && req.method === 'POST') { await party.move(item, (await readJson(req)).index); return send(res, 200, await party.view()); }
     if (item && parts[2] === 'start' && req.method === 'POST') { const it = await party.start(item); return send(res, 200, { ...(await party.view()), started: it }); }
+    return send(res, 405, { error: 'Method not allowed' });
+  }
+
+  // ---------- Singers and high scores (server/scores.mjs) ----------
+  if (parts[0] === 'singers') {
+    const name = parts[1] ? decodeURIComponent(parts[1]) : null;
+    if (!name && req.method === 'GET') return send(res, 200, scores.singers());
+    if (!name && req.method === 'POST') return send(res, 200, await scores.choose((await readJson(req)).name));
+    if (name && !parts[2] && req.method === 'GET') {
+      const page = scores.page(name);
+      return page ? send(res, 200, page) : send(res, 404, { error: 'No such singer' });
+    }
+    if (name && !parts[2] && req.method === 'PATCH') {
+      const renamed = await scores.rename(name, (await readJson(req)).name);
+      return send(res, 200, { name: renamed, ...scores.singers() });
+    }
+    if (name && !parts[2] && req.method === 'DELETE') {
+      await scores.remove(name, { scores: url.searchParams.get('scores') === '1' });
+      return send(res, 200, scores.singers());
+    }
+    return send(res, 405, { error: 'Method not allowed' });
+  }
+  if (parts[0] === 'scores' && !parts[1]) {
+    if (req.method === 'GET') {
+      const song = url.searchParams.get('song') || '', level = url.searchParams.get('level') || 'medium';
+      return send(res, 200, { top: scores.top(song, level) });
+    }
+    if (req.method === 'POST') {
+      const b = await readJson(req);
+      if (!validId(String(b.songId || ''))) return send(res, 400, { error: 'Which song?' });
+      const meta = await readMeta(b.songId).catch(() => null);
+      if (!meta) return send(res, 404, { error: 'No such song' });
+      const r = await scores.add({ ...b, title: meta.title, artist: meta.artist });
+      console.log(`[scores] ${r.entry.singer} sang “${meta.title}” (${r.entry.level}): ${r.entry.score}, #${r.rank} of ${r.of}${r.record ? ', a new record!' : ''}`);
+      return send(res, 201, r);
+    }
     return send(res, 405, { error: 'Method not allowed' });
   }
 
@@ -1397,6 +1434,7 @@ const party = new Party({
   },
 });
 await party.load();
+const scores = await new Scores(path.join(LIBRARY, 'scores.json')).load();
 server.listen(PORT, HOST, async () => {
   console.log(`Karaoke running at http://${HOST === '0.0.0.0' ? 'localhost' : HOST}:${PORT}`);
   console.log(`Library: ${LIBRARY}`);
