@@ -287,7 +287,8 @@ impl KaraokeApp {
                 let (xa, xb) = (x(start), x(end));
                 let words = p.with_clip_rect(Rect::from_min_max(pos2(xa, lane.top()), pos2(xb, lane.bottom())).intersect(lane));
                 let c = if start <= now && now < end { 0.75 } else { 0.35 };
-                words.text(pos2(xa + 3.0, lane.bottom() - 4.0), Align2::LEFT_BOTTOM, &l.text, egui::FontId::proportional(12.0), Color32::WHITE.gamma_multiply(c));
+                let shown = s.shown.lines.get(i).map_or(l.text.as_str(), |x| x.text.as_str());
+                words.text(pos2(xa + 3.0, lane.bottom() - 4.0), Align2::LEFT_BOTTOM, shown, egui::FontId::proportional(12.0), Color32::WHITE.gamma_multiply(c));
             }
         }
         // Reference notes; their thickness shows how close you must sing on this difficulty.
@@ -382,7 +383,7 @@ impl KaraokeApp {
         let r_level = s.scorer.as_ref().map_or("", |sc| sc.level.name);
         let mut action = None;
         let lyric = |l: &Option<crate::score::LineResult>| {
-            l.as_ref().and_then(|x| s.lyrics.lines.get(x.lyric)).map(|l| l.text.clone()).unwrap_or_default()
+            l.as_ref().and_then(|x| s.shown.lines.get(x.lyric)).map(|l| l.text.clone()).unwrap_or_default()
         };
         let (best_line, worst_line) = (lyric(&r.best_line), lyric(&r.worst_line));
         let fade = (el / 0.6).min(1.0);

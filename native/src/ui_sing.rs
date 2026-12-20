@@ -191,6 +191,20 @@ impl KaraokeApp {
                                 if ui.button("Edit lyrics").clicked() {
                                     self.nav = Some(Nav::Edit(s.song.id.clone()));
                                 }
+                                // Korean lyrics: romanized (the default) or Hangul.
+                                if s.lyrics.lines.iter().any(|l| crate::romanize::has_hangul(&l.text)) {
+                                    let hangul = self.settings.korean_hangul;
+                                    let (label, tip) = if hangul {
+                                        ("Romanized", "Show the Korean lyrics romanized (in Latin letters)")
+                                    } else {
+                                        ("Hangul", "Show the Korean lyrics in Hangul")
+                                    };
+                                    if ui.button(label).on_hover_text(tip).clicked() {
+                                        self.settings.korean_hangul = !hangul;
+                                        s.shown = crate::romanize::shown(&s.lyrics, !hangul);
+                                        self.save_settings();
+                                    }
+                                }
                                 match self.engine.mode() {
                                     Some(Mode::Stems) => self.tag(ui, "Studio stems", t.ok),
                                     Some(Mode::Plain) => self.tag(ui, "Karaoke track", t.ok),
@@ -376,7 +390,7 @@ impl KaraokeApp {
     }
 
     fn paint_synced(&mut self, p: &egui::Painter, rect: Rect, s: &SingState, now: f64) {
-        let lines: &[Line] = &s.lyrics.lines;
+        let lines: &[Line] = &s.shown.lines;
         let t = &self.t;
         let w = rect.width();
         let base = (w * 0.054).clamp(30.0, 92.0);
@@ -473,7 +487,7 @@ impl KaraokeApp {
 
     fn paint_plain(&mut self, p: &egui::Painter, rect: Rect, s: &SingState, now: f64) {
         let t = &self.t;
-        let has_text = s.lyrics.lines.iter().any(|l| !l.text.is_empty());
+        let has_text = s.shown.lines.iter().any(|l| !l.text.is_empty());
         if !has_text {
             let c = rect.center();
             p.text(c - vec2(0.0, 40.0), Align2::CENTER_CENTER, &s.song.title, self.lyric_font(56.0), t.text);
@@ -483,7 +497,7 @@ impl KaraokeApp {
         }
         // Unsynced: scroll the whole sheet in step with the song.
         let size = (rect.width() * 0.032).clamp(22.0, 48.0);
-        let text: String = s.lyrics.lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n");
+        let text: String = s.shown.lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n");
         let g = self.layout(p, &text, size, t.text, rect.width() * 0.84);
         let dur = self.engine.duration().max(1.0);
         let frac = ((now - 8.0) / (dur - 20.0).max(1.0)).clamp(0.0, 1.0) as f32;
@@ -515,8 +529,9 @@ fn line_starts_now(s: &mut SingState, pos: f64) -> String {
         .lyrics
         .lines
         .iter()
-        .filter(|l| !l.text.is_empty())
-        .filter_map(|l| l.time.map(|t| (t, l.text.clone())))
+        .zip(s.shown.lines.iter())
+        .filter(|(l, _)| !l.text.is_empty())
+        .filter_map(|(l, shown)| l.time.map(|t| (t, shown.text.clone())))
         .min_by(|a, b| (a.0 - lyric_t).abs().total_cmp(&(b.0 - lyric_t).abs()));
     match best {
         Some((t, text)) if (t - lyric_t).abs() <= 15.0 => {

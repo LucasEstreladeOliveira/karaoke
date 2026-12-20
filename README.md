@@ -29,6 +29,8 @@ The library shows *Downloading NN%*, then *Timing the lyrics…*, then *Karaoke 
 
 **A track that starts late.** Some karaoke videos have a few seconds of silence or a title card before the music. In the sing view, move all the lyrics with **«** / **»** (1 s) and **‹** / **›** (0.1 s), type the offset in the box (below 0 shows the lyrics later), or play to where a line should begin and press **Line starts now** (**N**): the nearest line is moved to that moment and every other line with it. The offset is saved per song.
 
+**Korean songs are shown romanized.** Lyrics in Hangul are shown in Latin letters (Revised Romanization, the way singers pronounce it: 색을 → *saegeul*, 입니다 → *imnida*), on the big lyrics, the pitch lane and the score card. English lines stay as they are. The **한글** button in the sing view switches to Hangul (and **Romanized** back); the choice is remembered. Only the display changes: the saved lyrics, Whisper's word check and the editor keep the Hangul. The Linux app uses a Korean font (Noto Sans CJK or Nanum Gothic) when Hangul is chosen; install one with `sudo pacman -S noto-fonts-cjk`.
+
 Install yt-dlp with `scripts/install-ytdlp.sh` (Homebrew or pacman; YouTube needs a recent yt-dlp, so update it if searches start failing). Adding your own audio files still works: **Or add an audio file**, or drop files on the library. The Linux app plays and scores karaoke tracks added in the web app (they share the library); finding them from the Linux app itself is still to do.
 
 Downloading from YouTube is for your personal use; YouTube's terms don't allow it in general, so it's on you to use it within the rules where you live.

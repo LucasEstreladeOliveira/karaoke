@@ -11,6 +11,7 @@ import { revealScore, CHEERS } from './reveal.js';
 import { LineRecorder, wav16k } from './listen.js';
 import { wordCredit } from './words.js';
 import { NextUp, takeAutoplay } from './party.js';
+import { romanizeLyrics, hasHangul } from './romanize.js';
 
 const WORDS_TAIL = 0.6;    // keep recording this long after a line ends (singers run late)
 const WORDS_BACKLOG = 3;   // lines waiting for Whisper before new ones are skipped
@@ -47,6 +48,7 @@ export class SingView {
         <div class="now"><b class="now-title"></b><span class="now-artist"></span></div>
         <span class="mode-tag"></span>
         <span class="sync-tag" hidden title="Whisper is timing the lyrics to this recording. They will update by themselves.">Syncing lyrics…</span>
+        <button class="btn ghost script-btn" hidden></button>
         <button class="btn ghost to-edit">Edit lyrics</button>
       </div>
       <div class="loading"><div class="loading-box"><p>Loading song…</p><progress max="1" value="0"></progress></div></div>
@@ -132,6 +134,7 @@ export class SingView {
 
     $('.back').onclick = () => { location.hash = '#/'; };
     $('.to-edit').onclick = () => { location.hash = `#/edit/${this.song.id}`; };
+    $('.script-btn').onclick = () => this.toggleScript();
     $('.play').onclick = () => engine.toggle();
     $('.fs').onclick = () => toggleFullscreen();
 
@@ -236,7 +239,7 @@ export class SingView {
     this.$('.now-artist').textContent = s.artist ? ` · ${s.artist}` : '';
     document.title = `${s.title} · Karaoke`;
     this.parsed = parseLrc(s.lyrics);
-    this.stage.setLyrics(this.parsed, this.songCard());
+    this.showLyrics();
     this.paintOffset();
     // The album cover: small in the top bar, and blurred behind everything.
     this.$('.now-cover').hidden = !s.coverUrl;
@@ -466,7 +469,7 @@ export class SingView {
         this.song.offset = fresh.offset || 0;
         this.offsetDirty = false;
         this.parsed = parseLrc(fresh.lyrics);
-        this.stage.setLyrics(this.parsed, this.songCard());
+        this.showLyrics();
         this.paintOffset();
         if (this.melody && !this.engine.playing) this.resetScore();
         toast(`Lyrics timed by Whisper on the original recording (${fresh.timing.heard} of ${fresh.timing.lines} lines heard)`);
@@ -517,7 +520,7 @@ export class SingView {
     if (!this.melody) return;
     const off = this.song.offset || 0;
     const lines = this.parsed.synced
-      ? this.parsed.lines.map((l, i) => (l.text ? { start: l.time - off, end: lineEnd(this.parsed.lines, i) - off, text: l.text } : null))
+      ? this.parsed.lines.map((l, i) => (l.text ? { start: l.time - off, end: lineEnd(this.parsed.lines, i) - off, text: l.text, show: this.shown?.lines[i]?.text ?? l.text, index: i } : null))
       : [];
     this.lineIndex = [];
     const kept = [];
@@ -629,7 +632,7 @@ export class SingView {
       .catch(() => {});
     const lineText = (res) => {
       if (!res) return '';
-      const l = this.parsed.lines[this.lineIndex[res.index]];
+      const l = (this.shown || this.parsed).lines[this.lineIndex[res.index]];
       return l ? esc(l.text) : '';
     };
     const pct = (x) => `${Math.round(x * 100)}%`;
@@ -717,7 +720,7 @@ export class SingView {
       g.rect(xa, 0, Math.max(0, xb - xa), h);
       g.clip();
       g.fillStyle = l.start <= t && t < l.end ? 'rgba(255,255,255,0.75)' : 'rgba(255,255,255,0.35)';
-      g.fillText(l.text, xa + 2, h - 4);
+      g.fillText(l.show ?? l.text, xa + 2, h - 4);
       g.restore();
     }
     // Reference notes; their thickness shows how close you must sing on this difficulty.
@@ -803,6 +806,29 @@ export class SingView {
     this.wake();
   }
 
+  /**
+   * Put the lyrics on screen. Korean (Hangul) is shown romanized unless chosen otherwise; scoring
+   * and Whisper's word check keep using the lyrics as written.
+   */
+  showLyrics() {
+    const korean = !!this.parsed?.lines.some((l) => hasHangul(l.text));
+    const hangul = prefs.get('koreanScript', 'roman') === 'hangul';
+    this.shown = korean && !hangul ? romanizeLyrics(this.parsed) : this.parsed;
+    this.stage.setLyrics(this.shown, this.songCard());
+    const b = this.$('.script-btn');
+    b.hidden = !korean;
+    b.textContent = hangul ? 'Romanized' : '한글';
+    b.title = hangul ? 'Show the Korean lyrics romanized (in Latin letters)' : 'Show the Korean lyrics in Hangul';
+    b.setAttribute('aria-label', b.title);
+  }
+
+  toggleScript() {
+    prefs.set('koreanScript', prefs.get('koreanScript', 'roman') === 'hangul' ? 'roman' : 'hangul');
+    this.showLyrics();
+    if (!this.engine.playing) this.resetScore(); // the lane's words too
+    else this.laneLines.forEach((l) => { l.show = this.shown.lines[l.index]?.text ?? l.text; });
+  }
+
   songCard() {
     const s = this.song;
     return { title: s.title, artist: s.artist, album: s.album, year: s.year, cover: s.coverUrl };
@@ -831,7 +857,7 @@ export class SingView {
         this.song.offset = fresh.offset || 0;
         this.offsetDirty = false;
         this.parsed = parseLrc(fresh.lyrics);
-        this.stage.setLyrics(this.parsed, this.songCard());
+        this.showLyrics();
         this.paintOffset();
         if (this.melody && !this.engine.playing) this.resetScore();
         toast('Lyrics synced to this recording');
@@ -869,7 +895,8 @@ export class SingView {
     }
     if (!best || Math.abs(best.time - lyricT) > 15) { toast('No lyric line near here: play to where a line starts'); return; }
     this.setOffset(best.time - t);
-    toast(`“${best.text.length > 40 ? best.text.slice(0, 40) + '…' : best.text}” now starts here`);
+    const shown = this.shown?.lines[this.parsed.lines.indexOf(best)]?.text || best.text;
+    toast(`“${shown.length > 40 ? shown.slice(0, 40) + '…' : shown}” now starts here`);
   }
 
   flushOffset() {

@@ -25,6 +25,8 @@ pub struct Settings {
     /// Difficulty: easy, medium, hard or expert.
     pub level: String,
     pub delay_ms: f32,
+    /// Korean lyrics in Hangul instead of romanized (Latin letters, the default).
+    pub korean_hangul: bool,
 }
 
 impl Default for Settings {
@@ -45,6 +47,7 @@ impl Default for Settings {
             lane: true,
             level: "medium".into(),
             delay_ms: 0.0,
+            korean_hangul: false,
         }
     }
 }
