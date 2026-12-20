@@ -9,17 +9,22 @@ const AUTOPLAY = 'karaoke.autoplay';
 /** Start a queued song: take it off the queue, open it, and play it once it has loaded. */
 export async function startQueued(item) {
   const r = await api.queueStart(item.id);
-  sessionStorage.setItem(AUTOPLAY, r.started.songId);
+  sessionStorage.setItem(AUTOPLAY, JSON.stringify({ id: r.started.songId, singer: r.started.name || null }));
   const hash = `#/sing/${r.started.songId}`;
   if (location.hash === hash) window.dispatchEvent(new HashChangeEvent('hashchange')); // the same song again
   else location.hash = hash;
 }
 
-/** Was this song opened from the queue? (Then it plays by itself.) Asks once. */
+/**
+ * Was this song opened from the queue? Then it plays by itself, sung by the guest who asked for
+ * it: returns { singer } (the name they gave), or null. Asks once.
+ */
 export function takeAutoplay(id) {
-  const want = sessionStorage.getItem(AUTOPLAY) === id;
-  if (want) sessionStorage.removeItem(AUTOPLAY);
-  return want;
+  let want = null;
+  try { want = JSON.parse(sessionStorage.getItem(AUTOPLAY)); } catch { /* none */ }
+  if (want?.id !== id) return null;
+  sessionStorage.removeItem(AUTOPLAY);
+  return { singer: want.singer || null };
 }
 
 const qrSrc = (state) => `/api/party/qr?u=${encodeURIComponent(state.url || '')}`;

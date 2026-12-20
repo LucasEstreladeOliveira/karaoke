@@ -23,6 +23,7 @@ export class Library {
         <div class="brand"><span class="logo">♪</span><h1>Karaoke</h1></div>
         <input class="search" type="search" placeholder="Search songs, artists, albums" aria-label="Search songs, artists or albums">
         <div class="engine-pill" title=""></div>
+        <a class="btn singers-btn" href="#/singers" title="Singers and their high scores">Singers</a>
         <button class="btn party-btn" aria-expanded="false" title="Let guests add songs from their phones">Party</button>
         <button class="btn primary add-song" aria-expanded="false">Add a song</button>
       </header>

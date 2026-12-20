@@ -12,6 +12,7 @@ import { LineRecorder, wav16k } from './listen.js';
 import { wordCredit } from './words.js';
 import { NextUp, takeAutoplay } from './party.js';
 import { romanizeLyrics, hasHangul } from './romanize.js';
+import { SingerPicker, boardHtml, boardNews } from './singers.js';
 
 const WORDS_TAIL = 0.6;    // keep recording this long after a line ends (singers run late)
 const WORDS_BACKLOG = 3;   // lines waiting for Whisper before new ones are skipped
@@ -46,6 +47,7 @@ export class SingView {
         <button class="btn icon back" title="Back to library (Esc)" aria-label="Back to library">←</button>
         <img class="now-cover" alt="" hidden>
         <div class="now"><b class="now-title"></b><span class="now-artist"></span></div>
+        <button class="btn ghost singer-btn" type="button"></button>
         <span class="mode-tag"></span>
         <span class="sync-tag" hidden title="Whisper is timing the lyrics to this recording. They will update by themselves.">Syncing lyrics…</span>
         <button class="btn ghost script-btn" hidden></button>
@@ -53,6 +55,7 @@ export class SingView {
       </div>
       <div class="loading"><div class="loading-box"><p>Loading song…</p><progress max="1" value="0"></progress></div></div>
       <div class="score-card" hidden></div>
+      <div class="singer-pick" hidden></div>
       <div class="sing-bottom">
         <div class="seekrow">
           <span class="t-cur">0:00</span>
@@ -202,6 +205,7 @@ export class SingView {
       if (this.stemsReady && !engine.playing && !this.swapping) this.useStems();
     });
     this.nextUp = new NextUp(root);
+    this.picker = new SingerPicker(root);
     engine.addEventListener('ended', () => {
       const scoring = this.scoringActive;
       this.root.classList.add('ended');
@@ -219,6 +223,7 @@ export class SingView {
   async show(id) {
     this.root.classList.remove('ended');
     this.hideScoreCard();
+    this.picker.close();
     this.nextUp.cancel();
     this.$('.loading').classList.add('on');
     document.addEventListener('keydown', this.onKey);
@@ -272,7 +277,19 @@ export class SingView {
     this.paintPlay();
     this.loop();
     if (this.mic.settings.enabled) this.toggleMic(this.mic.settings.deviceId, true);
-    if (takeAutoplay(id)) this.engine.play().catch(() => {}); // started from the party queue
+    const auto = takeAutoplay(id);
+    if (auto) {
+      // Started from the party queue: the guest who asked for it sings, and it plays by itself.
+      if (auto.singer) await this.picker.choose(auto.singer);
+      else await this.picker.load();
+      this.engine.play().catch(() => {});
+    } else {
+      await this.picker.load();
+      // Scoring: who's singing? Picking someone starts the song.
+      if (this.mic.settings.enabled && this.mic.settings.scoring && !this.engine.playing) {
+        this.picker.open({ then: () => { if (!this.engine.playing && this.song?.id === id) this.engine.play().catch(() => {}); } });
+      }
+    }
     this.paintMicPanel();
     this.wake();
     this.prepareMelody(s.id);
@@ -367,6 +384,7 @@ export class SingView {
   hide() {
     cancelAnimationFrame(this.raf);
     this.nextUp.cancel();
+    this.picker.close();
     this.recorder?.stop();
     this.wordJobs.clear();
     this.wordsWarm = false;
@@ -626,10 +644,16 @@ export class SingView {
     const r = scorer.result();
     this.lastSongT = null;
     if (r.frames < 100) { this.$('.score-card').hidden = true; return; } // under ~2 s of melody heard
-    const prevBest = this.song.bestScore?.score ?? null;
-    api.update(this.song.id, { lastScore: { score: r.score, grade: r.grade, level: this.mic.settings.level } })
+    const level = this.mic.settings.level;
+    api.update(this.song.id, { lastScore: { score: r.score, grade: r.grade, level } })
       .then((u) => { this.song.bestScore = u.bestScore; })
       .catch(() => {});
+    // Save the performance under the singer's name; the answer is the song's top 5.
+    const board = await Promise.race([
+      api.saveScore({ songId: this.song.id, singer: this.picker.singer, level, score: r.score, grade: r.grade, pitch: r.pitch, timing: r.timing, coverage: r.coverage, words: r.words }),
+      new Promise((res) => setTimeout(() => res(null), 4000)),
+    ]).catch((e) => { toast(`Could not save the score: ${e.message}`, 'error'); return null; });
+    if (this.scorer !== scorer) return; // another song or a restart meanwhile
     const lineText = (res) => {
       if (!res) return '';
       const l = (this.shown || this.parsed).lines[this.lineIndex[res.index]];
@@ -638,16 +662,16 @@ export class SingView {
     const pct = (x) => `${Math.round(x * 100)}%`;
     const bar = (label, x, weight) => `
       <div class="sc-bar" data-raw="${x}" data-value="${pct(x)}"><span>${label} <small>${weight}</small></span><div><i style="width:0"></i></div><b>0%</b></div>`;
-    const newBest = prevBest == null || r.score > prevBest;
     const card = this.$('.score-card');
     card.innerHTML = `
       <canvas class="sc-confetti"></canvas>
-      <div class="sc-box" data-stage="tease">
-        <p class="sc-song">${esc(this.song.title)} · ${this.scorer.level.name}</p>
+      <div class="sc-box${board ? ' has-board' : ''}${board?.record ? ' is-record' : ''}" data-stage="tease">
+        <div class="sc-left">
+        <p class="sc-song">${board ? `<b>${esc(board.entry.singer)}</b> · ` : ''}${esc(this.song.title)} · ${this.scorer.level.name}</p>
         <p class="sc-tease">And your score is<span class="dots"><i>.</i><i>.</i><i>.</i></span></p>
         <div class="sc-main"><span class="sc-grade g-${r.grade}">${r.grade}</span><span class="sc-score">0</span></div>
         <p class="sc-cheer g-${r.grade}">${CHEERS[r.grade]}</p>
-        ${newBest ? '<p class="sc-best">New best!</p>' : `<p class="sc-prev">Best ${prevBest}</p>`}
+        ${board ? boardNews(board) : ''}
         ${r.pitch != null ? bar('Pitch', r.pitch, pct(r.weights.pitch)) : ''}
         ${r.words != null ? bar('Words', r.words, pct(r.weights.words)) : ''}
         ${bar('Timing', r.timing, pct(r.weights.timing))}
@@ -660,15 +684,17 @@ export class SingView {
         ${r.bestLine ? `<p class="sc-line"><span>Best line</span>${lineText(r.bestLine)}</p>` : ''}
         ${r.worstLine ? `<p class="sc-line"><span>Practise</span>${lineText(r.worstLine)}</p>` : ''}
         ${!['stems', 'karaoke'].includes(this.melody.source) ? '<p class="hint">Approximate score: this song has not been split with Demucs yet.</p>' : ''}
+        </div>
+        </div>
+        ${boardHtml(board)}
         <div class="sc-actions">
           <button class="btn primary" data-act="again">Sing again</button>
           <button class="btn" data-act="library">Library</button>
           <button class="btn ghost" data-act="close">Close</button>
         </div>
-        </div>
       </div>`;
     card.hidden = false;
-    this.skipReveal = revealScore(card, r, { ctx: this.engine.ctx, newBest });
+    this.skipReveal = revealScore(card, r, { ctx: this.engine.ctx, newBest: board ? board.record || board.first || board.personalBest : true, record: !!board?.record });
   }
 
   hideScoreCard() {
@@ -1005,6 +1031,7 @@ export class SingView {
 
   key(e) {
     if (e.target.closest('input[type="text"], input[type="search"], input[type="number"], textarea, select')) return;
+    if (this.picker.isOpen) return; // its own keys (Esc closes it)
     const k = e.key;
     if (k === ' ' || k === 'k') { e.preventDefault(); this.engine.toggle(); }
     else if (k === 'ArrowLeft') { e.preventDefault(); this.engine.seek(this.engine.currentTime - 5); }
@@ -1017,6 +1044,7 @@ export class SingView {
     else if (k === '}') this.nudgeOffset(-1);
     else if (k === 'n' || k === 'N') this.lineStartsNow();
     else if (k === 'f' || k === 'F') toggleFullscreen();
+    else if (k === 's' || k === 'S') { e.preventDefault(); this.picker.open(); }
     else if (k === 'Home') { this.engine.seek(0); this.resetScore(); }
     else if (k === 'Escape' && !this.$('.score-card').hidden) this.hideScoreCard();
     else if (k === 'Escape' && !document.fullscreenElement) location.hash = '#/';
