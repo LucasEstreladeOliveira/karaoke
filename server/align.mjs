@@ -17,6 +17,8 @@ const HOP = 1102;        // ~10 frames a second
 export const FRAME = HOP / RATE;
 const STEP_COST = 0.1;   // penalty for stretching one side (a step that is not diagonal)
 const SMOOTH = 100;      // frames each side for the median (±10 s)
+const FREE_START = Math.round(30 / FRAME); // either recording may start up to 30 s into the other
+const SKIP_COST = 0.2;   // per frame skipped at the start: worse than a match, better than a hold
 
 /** Decode any audio file to mono float32 (at RATE unless told) with ffmpeg. */
 export function decodeMono(file, rate = RATE) {
@@ -97,10 +99,16 @@ export function align(A, B) {
     return 1 - s;
   };
   // Accumulated cost, two rows at a time; the step taken is kept for the way back (1 byte each).
-  // Both recordings start together and end together: a longer intro or ending on one side is
-  // absorbed by steps that hold the other side, each costing STEP_COST on top of the mismatch.
+  // The start is loose: the path may begin up to FREE_START into either recording (a longer
+  // intro on one side), each skipped frame costing SKIP_COST. Inside, a stretch on one side is
+  // absorbed by steps that hold the other, each costing STEP_COST on top of the mismatch.
+  // The end is open: a karaoke version often stops early (a chorus left out, an early fade), so
+  // the path may end anywhere in the last half of either recording's final frame row or column,
+  // where its cost per step is lowest.
   const steps = new Uint8Array(n * m); // 1 diagonal, 2 from i-1 (B held), 3 from j-1 (A held)
   let prev = new Float64Array(m), cur = new Float64Array(m);
+  const lastCol = new Float64Array(n);
+  let lastRow = null;
   for (let i = 0; i < n; i++) {
     for (let j = 0; j < m; j++) {
       const c = dist(i, j);
@@ -108,35 +116,57 @@ export function align(A, B) {
       const d = i > 0 && j > 0 ? prev[j - 1] : Infinity;
       const u = i > 0 ? prev[j] + STEP_COST : Infinity;
       const l = j > 0 ? cur[j - 1] + STEP_COST : Infinity;
-      if (d <= u && d <= l) { cur[j] = c + d; steps[i * m + j] = 1; }
+      // Or start here, skipping the first frames of one recording (a longer intro, a count-in).
+      const s = (i === 0 && j < FREE_START) || (j === 0 && i < FREE_START) ? (i + j) * SKIP_COST : Infinity;
+      if (s < d && s < u && s < l) { cur[j] = c + s; steps[i * m + j] = 0; }
+      else if (d <= u && d <= l) { cur[j] = c + d; steps[i * m + j] = 1; }
       else if (u <= l) { cur[j] = c + u; steps[i * m + j] = 2; }
       else { cur[j] = c + l; steps[i * m + j] = 3; }
     }
+    lastCol[i] = cur[m - 1];
+    if (i === n - 1) lastRow = Float64Array.from(cur);
     [prev, cur] = [cur, prev];
   }
+  // Per step, a path from (0,0) to (i,j) has about i + j + 1 cells (diagonals count once each
+  // way, holds once): normalise by that, so shorter paths aren't favoured just for being short.
+  let endI = n - 1, endJ = m - 1, best = lastRow[m - 1] / (n + m - 1);
+  for (let j = Math.floor(m / 2); j < m - 1; j++) {
+    const v = lastRow[j] / (n + j);
+    if (v < best) { best = v; endI = n - 1; endJ = j; }
+  }
+  for (let i = Math.floor(n / 2); i < n - 1; i++) {
+    const v = lastCol[i] / (i + m);
+    if (v < best) { best = v; endI = i; endJ = m - 1; }
+  }
   const map = new Float32Array(n).fill(NaN);
-  let i = n - 1, j = m - 1, len = 0, total = 0;
+  let i = endI, j = endJ, len = 0, total = 0;
   for (;;) {
     if (Number.isNaN(map[i])) map[i] = j;
     total += dist(i, j);
     len++;
-    if (i === 0 && j === 0) break;
     const s = steps[i * m + j];
+    if ((i === 0 && j === 0) || s === 0) break;
     if (s === 1) { i--; j--; } else if (s === 2) i--; else j--;
   }
 
-  // Smooth the shift (B frame − A frame) with a running median, then rebuild the map.
+  // Before the path's start (the original's intro, missing from the karaoke version), the first
+  // shift holds.
+  const startI = map.findIndex((v) => !Number.isNaN(v));
+  for (let k = 0; k < startI; k++) map[k] = map[startI] - (startI - k);
+  // Smooth the shift (B frame − A frame) with a running median, then rebuild the map. Past the
+  // matched part (the karaoke version stopped early), the last shift carries on.
   const shift = Float32Array.from(map, (v, k) => v - k);
   const smooth = new Float32Array(n);
   const win = [];
   for (let k = 0; k < n; k++) {
-    const a = Math.max(0, k - SMOOTH), b = Math.min(n, k + SMOOTH + 1);
+    if (k > endI) { smooth[k] = smooth[endI]; continue; }
+    const a = Math.max(0, k - SMOOTH), b = Math.min(endI + 1, k + SMOOTH + 1);
     win.length = 0;
     for (let q = a; q < b; q += 5) win.push(shift[q]);
     win.sort((x, y) => x - y);
     smooth[k] = win[win.length >> 1];
   }
-  const out = Float32Array.from(smooth, (s, k) => Math.max(0, Math.min(m - 1, k + s)));
+  const out = Float32Array.from(smooth, (s, k) => Math.max(0, k <= endI ? Math.min(m - 1, k + s) : k + s));
 
   // How good is this match? Compare with frames paired at random.
   let base = 0;
@@ -144,7 +174,7 @@ export function align(A, B) {
   let seed = 12345;
   const rnd = () => ((seed = (seed * 1103515245 + 12345) >>> 0) / 4294967296);
   for (let r = 0; r < R; r++) base += dist(Math.floor(rnd() * n), Math.floor(rnd() * m));
-  return { map: out, cost: total / len, baseline: base / R };
+  return { map: out, cost: total / len, baseline: base / R, matched: endI + 1 };
 }
 
 /**
@@ -153,8 +183,8 @@ export function align(A, B) {
  * path wander. Trusted when the shift fits a line closely, with a tempo within ±8%, and the path
  * matches clearly better than unrelated music would.
  */
-export function judge(map, cost, baseline) {
-  const n = map.length;
+export function judge(map, cost, baseline, matched = map.length) {
+  const n = Math.min(map.length, matched); // only the part of the original that was matched
   let sx = 0, sy = 0, sxx = 0, sxy = 0;
   for (let k = 0; k < n; k++) {
     const x = k * FRAME, y = (map[k] - k) * FRAME;
@@ -166,6 +196,25 @@ export function judge(map, cost, baseline) {
   for (let k = 0; k < n; k++) r += ((map[k] - k) * FRAME - (icept + slope * k * FRAME)) ** 2;
   const residual = Math.sqrt(r / n);
   return { slope, residual, trusted: Math.abs(slope) < 0.08 && residual < 2 && cost < baseline * 0.85 };
+}
+
+/**
+ * The inverse of a warp: for a time in the karaoke track, the time in the original (of length
+ * `duration` seconds). Built on the warp's frames; where the warp holds still, the earliest.
+ */
+export function invertWarp(warp, duration) {
+  const n = Math.max(2, Math.ceil(duration / FRAME) + 1);
+  const at = new Float64Array(n);
+  let last = -Infinity;
+  for (let k = 0; k < n; k++) { last = Math.max(last, warp(k * FRAME)); at[k] = last; }
+  return (u) => {
+    if (u <= at[0]) return Math.max(0, u - at[0]);
+    if (u >= at[n - 1]) return (n - 1) * FRAME + (u - at[n - 1]);
+    let lo = 0, hi = n - 1;
+    while (hi - lo > 1) { const mid = (lo + hi) >> 1; if (at[mid] < u) lo = mid; else hi = mid; }
+    const span = at[hi] - at[lo];
+    return (lo + (span > 0 ? (u - at[lo]) / span : 0)) * FRAME;
+  };
 }
 
 /** Time in the karaoke track for time t (seconds) in the original. */
@@ -223,11 +272,15 @@ export function warpLrc(lrc, fn) {
 export async function alignFiles(originalFile, karaokeFile) {
   const [a, b] = await Promise.all([decodeMono(originalFile), decodeMono(karaokeFile)]);
   const r = align(chroma(a), chroma(b));
-  const shifts = Array.from(r.map, (v, k) => (v - k) * FRAME).sort((x, y) => x - y);
-  const j = judge(r.map, r.cost, r.baseline);
+  const shifts = Array.from(r.map.subarray(0, r.matched), (v, k) => (v - k) * FRAME).sort((x, y) => x - y);
+  const j = judge(r.map, r.cost, r.baseline, r.matched);
+  const warp = (t) => warpTime(r.map, t);
   return {
     duration: b.length / RATE, // of the karaoke track
-    warp: (t) => warpTime(r.map, t),
+    originalDuration: a.length / RATE,
+    matchedUntil: r.matched * FRAME, // of the original: the karaoke version may stop early
+    warp,
+    unwarp: invertWarp(warp, a.length / RATE),
     trusted: j.trusted,
     tempo: 1 + j.slope,
     residual: j.residual,

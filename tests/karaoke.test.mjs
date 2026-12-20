@@ -84,8 +84,8 @@ test('pitchless scoring: singing through the lines scores, any pitch', () => {
   assert.equal(quiet.result().score, 0);
 });
 
-import { warpLrc, judge, align, FRAME, warpTime, warpMelody } from '../server/align.mjs';
-import { pickOriginal } from '../server/karaoke.mjs';
+import { warpLrc, judge, align, FRAME, warpTime, warpMelody, invertWarp } from '../server/align.mjs';
+import { pickOriginal, pickOriginals } from '../server/karaoke.mjs';
 
 test('warpLrc moves line and word stamps, and leaves the rest', () => {
   const lrc = '[ar:Queen]\n[00:01.50]<00:01.50>Is <00:02.00>this\n[01:00.00]Mama';
@@ -111,6 +111,29 @@ test('alignment: a shifted, slightly faster copy is trusted; a wandering path is
   assert.ok(!judge(wandering, 0.1, 0.3).trusted);
 });
 
+test('alignment: a karaoke version that skips the intro and stops early', () => {
+  // The copy leaves out the original's first 12 s, and stops at 150 s of the original (of 200 s).
+  let seed = 11;
+  const rnd = () => ((seed = (seed * 1103515245 + 12345) >>> 0) / 4294967296);
+  const chords = Array.from({ length: 90 }, () => Math.floor(rnd() * 12));
+  const frame = (t) => { const v = new Float32Array(12); const c = chords[Math.floor(t / 2.5) % 90]; v[c] = 0.8; v[(c + 4) % 12] = 0.5; v[(c + 7) % 12] = 0.33; return v; };
+  const n = Math.round(200 / FRAME), m = Math.round(138 / FRAME);
+  const A = new Float32Array(n * 12), B = new Float32Array(m * 12);
+  for (let i = 0; i < n; i++) A.set(frame(i * FRAME), i * 12);
+  for (let j = 0; j < m; j++) B.set(frame(j * FRAME + 12), j * 12);
+  const r = align(A, B);
+  const j = judge(r.map, r.cost, r.baseline, r.matched);
+  assert.ok(j.trusted, JSON.stringify(j));
+  assert.ok(Math.abs(r.matched * FRAME - 150) < 3, `matched until ${r.matched * FRAME}`);
+  for (const t of [20, 80, 140]) assert.ok(Math.abs(warpTime(r.map, t) - (t - 12)) < 0.5, `${t} s → ${warpTime(r.map, t)}`);
+});
+
+test('invertWarp undoes a warp', () => {
+  const warp = (t) => (t < 10 ? 2 : 2 + (t - 10) * 0.98);
+  const back = invertWarp(warp, 120);
+  for (const t of [15, 40, 100]) assert.ok(Math.abs(back(warp(t)) - t) < 0.05, `${t} → ${back(warp(t))}`);
+});
+
 test('the original recording: official audio of the right length, never karaoke or live', () => {
   const want = { title: 'Bohemian Rhapsody', artist: 'Queen' };
   const vids = [
@@ -121,6 +144,19 @@ test('the original recording: official audio of the right length, never karaoke 
   ];
   assert.equal(pickOriginal(vids, want, 355).channel, 'Queen - Topic');
   assert.equal(pickOriginal(vids.slice(0, 1), want, 355), null);
+});
+
+test('the original recording with no artist known: the artist\'s own channel, never a tour video', () => {
+  const v = (title, channel, duration) => ({ id: title.slice(0, 11), title, channel, duration });
+  const videos = [
+    v('jão - coincidências [LETRA/LEGENDADO]', 'cam', 221),
+    v('Jão - Coincidências (Turnê Memórias Póstumas São Paulo)', 'Fogs', 233),
+    v('Coincidências', 'Jão', 221),
+    v('Jão - Coincidências Studio Version Turnê', 'Jão Studio Version', 325),
+  ];
+  const picked = pickOriginals(videos, { title: 'coincidências jao', artist: '' });
+  assert.equal(picked[0].title, 'Coincidências');
+  assert.ok(!picked.some((p) => /Turnê/.test(p.title)));
 });
 
 test('warpMelody moves notes onto the karaoke timeline', () => {

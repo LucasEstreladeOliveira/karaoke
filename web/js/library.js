@@ -1,7 +1,7 @@
 // Song library: list, add (find a karaoke version on YouTube, or an audio file by button or drag &
 // drop), separate, delete.
 
-import { api, esc, fmtTime, toast, syncProgress } from './api.js';
+import { api, esc, fmtTime, toast, syncProgress, jobLabel } from './api.js';
 
 /** Lower case without accents, for searching: "Lilás" → "lilas". */
 const fold = (s) => String(s ?? '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
@@ -130,8 +130,8 @@ export class Library {
             : `<span class="tag busy">${esc(s.fetch.stage)}…</span>`)
           : fetchSt === 'error' ? `<span class="tag err" title="${esc(s.fetch.error)}">Download failed</span>`
           : `<span class="tag ok" title="${esc(karaokeNote(s))}">Karaoke track</span>`
-            + (['queued', 'running'].includes(s.melodyJob?.state) ? `<span class="tag busy" title="Taking the melody from the original recording, for the pitch lane${s.melodyJob.stage ? `: ${esc(s.melodyJob.stage.toLowerCase())}` : ''}">Finding the melody${s.melodyJob.progress ? ` ${s.melodyJob.progress}%` : '…'}</span>`
-              : s.melodyJob?.state === 'error' ? `<span class="tag warn" title="${esc(s.melodyJob.error)}">No melody</span>` : ''))
+            + (['queued', 'running'].includes(s.melodyJob?.state) ? `<span class="tag busy sync-prog" style="--p:${s.melodyJob.state === 'running' ? s.melodyJob.progress || 0 : 0}%" title="Working from the original recording: Whisper times the lyrics to its singer, and its melody becomes the pitch lane${s.melodyJob.stage ? `. Now: ${esc(s.melodyJob.stage.toLowerCase())}` : ''}">${esc(jobLabel(s.melodyJob))}${s.melodyJob.state === 'running' && s.melodyJob.progress ? ` ${s.melodyJob.progress}%` : '…'}</span>`
+              : s.melodyJob?.state === 'error' ? `<span class="tag warn" title="${esc(s.melodyJob.error)}">${s.hasMelody ? 'Lyrics not timed' : 'No melody'}</span>` : ''))
         : st === 'done' ? '<span class="tag ok">Studio stems</span>'
         : st === 'running' ? `<span class="tag busy">Separating ${s.stems.progress || 0}%</span>`
         : st === 'queued' ? '<span class="tag busy">Queued</span>'
@@ -335,7 +335,10 @@ function karaokeNote(s) {
   const timed = a?.state === 'done'
     ? ` Lyrics timed to this track${Math.abs(a.shift) >= 0.05 ? ` (${a.shift > 0 ? 'later' : 'earlier'} by ${Math.abs(a.shift).toFixed(1)} s` + (Math.abs(a.tempo - 1) >= 0.005 ? `, ${Math.abs((a.tempo - 1) * 100).toFixed(1)}% ${a.tempo > 1 ? 'slower' : 'faster'})` : ')') : ''}.`
     : a?.reason ? ` Lyrics not re-timed: ${a.reason}.` : '';
-  return v + timed;
+  const t = s.timing;
+  const whisper = t?.state === 'done' ? ` Whisper timed the lyrics on the original recording (${t.heard} of ${t.lines} lines heard).`
+    : t?.reason || t?.error ? ` Whisper timing: ${t.reason || t.error}.` : '';
+  return v + (t?.state === 'done' ? whisper : timed + whisper);
 }
 
 function fmtViews(n) {

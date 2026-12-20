@@ -179,23 +179,40 @@ function share(ws, text) {
  * lyrics were timed to). Returns the best video, or null when none is convincing.
  */
 export function pickOriginal(videos, want, duration) {
+  return pickOriginals(videos, want, duration)[0] || null;
+}
+
+/** Every likely original recording among the results, best first. */
+export function pickOriginals(videos, want, duration) {
   const tWords = words(want.title), aWords = words(want.artist);
-  let best = null;
+  const out = [];
   for (const v of videos) {
     const t = fold(v.title).replace(/[^\p{L}\p{N}]+/gu, ' ');
     const ch = fold(v.channel);
-    if (KARAOKE.test(t) || BAD.test(t.replace(/official (music )?video|clipe oficial|lyrics? video|letra oficial/g, ''))) continue;
-    let score = 5 * share(tWords, t) + 2 * share(aWords, t + ' ' + ch);
+    const chText = ch.replace(/[^\p{L}\p{N}]+/gu, ' ').replace(/ topic$/, '').trim();
+    if (KARAOKE.test(t) || BAD.test(t.replace(/official (music )?video|clipe oficial|lyrics? video|letra oficial/g, '')) || NOT_ORIGINAL.test(t)) continue;
+    // The title's words may be in the channel's name: with no artist known, "coincidencias jao"
+    // is the song "Coincidências" on the channel "Jão".
+    let score = 5 * share(tWords, `${t} ${chText}`) + 2 * share(aWords, `${t} ${chText}`);
     if (/ topic$/.test(ch)) score += 4;
+    // The artist's own channel.
+    const chWords = words(chText);
+    if (chWords.length && (aWords.length ? share(aWords, chWords.join(' ')) === 1 && share(chWords, aWords.join(' ')) === 1
+      : chWords.every((w) => tWords.includes(w)))) score += 3;
     if (/\b(official audio|audio oficial|audio)\b/.test(t)) score += 3;
     if (duration && v.duration) {
       const off = Math.abs(v.duration - duration);
       score += off <= 2 ? 6 : off <= 5 ? 3 : off <= 15 ? 0 : -8;
     }
-    if (!best || score > best.score) best = { ...v, score };
+    if (score >= ORIGINAL_ENOUGH) out.push({ ...v, score });
   }
-  return best && best.score >= 10 ? best : null;
+  return out.sort((a, b) => b.score - a.score);
 }
+
+// Low enough to take an artist's own upload when the song's length isn't known: the alignment
+// with the karaoke track checks it is the same recording before anything is used.
+const ORIGINAL_ENOUGH = 8;
+const NOT_ORIGINAL = /\b(turne|tour|show|acustico|acoustic|unplugged|fan ?made|studio version|versao|version|demo|ensaio|rehearsal|karaoke)\b/;
 
 /** Is the best result good enough to pick without asking? */
 export const GOOD_ENOUGH = 8;

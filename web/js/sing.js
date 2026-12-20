@@ -1,7 +1,7 @@
 // Sing view: full-screen lyrics, transport, guide-vocal and music levels, lyric offset,
 // microphone setup and scoring.
 
-import { api, esc, fmtTime, toast, prefs, syncProgress } from './api.js';
+import { api, esc, fmtTime, toast, prefs, syncProgress, jobLabel } from './api.js';
 import { parseLrc } from './lrc.js';
 import { Stage, lineEnd } from './stage.js';
 import { Mic, SETUPS } from './mic.js';
@@ -271,8 +271,8 @@ export class SingView {
       if (st.demucs && !['demucs', 'karaoke'].includes(this.engine.quality)) {
         api.separate(id, true).then(() => this.watchStems()).catch(() => {});
       }
-      // A karaoke track without its melody yet: hurry the job that finds it.
-      if (this.engine.quality === 'karaoke' && this.melody?.pitchless && !['error', 'done'].includes(this.song.melodyJob?.state)) {
+      // A karaoke track waiting for its lyric timing or melody: hurry the job that finds them.
+      if (this.engine.quality === 'karaoke' && ['queued', 'running'].includes(this.song.melodyJob?.state)) {
         api.separate(id, true).then(() => this.watchMelody()).catch(() => {});
       }
     }).catch(() => {});
@@ -434,24 +434,55 @@ export class SingView {
       : 'Karaoke track: the score is your timing and singing every line.');
   }
 
-  /** Poll the melody job; use the melody as soon as it's there (between runs, not mid-song). */
+  /**
+   * Poll a karaoke track's original-recording job (meta.melodyJob): it times the lyrics with
+   * Whisper and finds the melody. New lyric times are used as soon as they're there; the melody
+   * between runs, not mid-song.
+   */
   watchMelody() {
     clearTimeout(this.melodyTimer);
     const id = this.song?.id;
-    if (!id || !this.melody?.pitchless) return;
+    if (!id || this.song.kind !== 'karaoke') return;
+    this.paintJobTag();
     this.melodyTimer = setTimeout(async () => {
       const fresh = await api.song(id).catch(() => null);
-      if (!fresh || this.song?.id !== id || !this.melody?.pitchless) return;
+      if (!fresh || this.song?.id !== id) return;
       this.song.melodyJob = fresh.melodyJob;
+      this.song.timing = fresh.timing;
       this.paintMelodyJob();
+      if (fresh.lyrics !== this.song.lyrics && fresh.timing?.state === 'done') {
+        this.song.lyrics = fresh.lyrics;
+        this.song.offset = fresh.offset || 0;
+        this.offsetDirty = false;
+        this.parsed = parseLrc(fresh.lyrics);
+        this.stage.setLyrics(this.parsed, this.songCard());
+        this.paintOffset();
+        if (this.melody && !this.engine.playing) this.resetScore();
+        toast(`Lyrics timed by Whisper on the original recording (${fresh.timing.heard} of ${fresh.timing.lines} lines heard)`);
+      }
       const st = fresh.melodyJob?.state;
-      if (st === 'done' && !this.engine.playing) {
+      if (st === 'done' && this.melody?.pitchless) {
+        if (this.engine.playing) return this.watchMelody(); // wait for a pause
         await this.prepareMelody(id);
         if (!this.melody?.pitchless) toast('Melody found: the pitch lane is on');
-        return;
       }
-      if (st !== 'error') this.watchMelody();
+      if (st === 'queued' || st === 'running') this.watchMelody();
+      else this.paintJobTag();
     }, 4000);
+  }
+
+  /** The top-bar tag while the original-recording job runs ("Timing lyrics 40%"). */
+  paintJobTag() {
+    if (this.song?.kind !== 'karaoke') return;
+    const j = this.song.melodyJob || {};
+    const busy = j.state === 'queued' || j.state === 'running';
+    const tag = this.$('.sync-tag');
+    tag.hidden = !busy;
+    if (!busy) return;
+    const label = jobLabel(j);
+    tag.textContent = `${label}${j.progress && j.state === 'running' ? ` ${j.progress}%` : '…'}`;
+    tag.title = 'Working from the original recording: Whisper times the lyrics to its singer, and its melody becomes the pitch lane. Both are moved onto this karaoke track, and update by themselves.';
+    tag.style.setProperty('--p', `${j.state === 'running' ? j.progress || 0 : 0}%`);
   }
 
   melodyNote(text) {
@@ -769,6 +800,7 @@ export class SingView {
   /** While the lyrics are being synced in the background, show it and swap them in when done. */
   watchSync() {
     clearTimeout(this.syncTimer);
+    if (this.song?.kind === 'karaoke') return this.watchMelody(); // timed from the original instead
     const s = this.song?.sync || {};
     const busy = s.state === 'queued' || s.state === 'running';
     const tag = this.$('.sync-tag');
@@ -969,3 +1001,4 @@ function toggleFullscreen() {
   if (document.fullscreenElement) document.exitFullscreen();
   else document.documentElement.requestFullscreen().catch(() => {});
 }
+

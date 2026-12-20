@@ -95,3 +95,15 @@ export const prefs = {
   },
   set(key, v) { localStorage.setItem(`karaoke.${key}`, JSON.stringify(v)); },
 };
+
+/** A short name for what a karaoke track's original-recording job is doing. */
+export function jobLabel(j) {
+  if (j.state === 'queued') return 'Waiting to time lyrics';
+  return {
+    'Finding the original recording': 'Getting the original',
+    'Matching it to the karaoke track': 'Matching the original',
+    'Separating the singer (Demucs)': 'Separating the singer',
+    'Timing the lyrics with Whisper': 'Timing lyrics (Whisper)',
+    'Reading the melody': 'Finding the melody',
+  }[j.stage] || 'Working on the original';
+}
