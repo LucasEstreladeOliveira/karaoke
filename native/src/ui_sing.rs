@@ -2,14 +2,12 @@
 
 use crate::app::{KaraokeApp, Nav, SingState};
 use crate::audio::{LoadStatus, Mode};
-use crate::lrc::{self, Line};
+use crate::lrc;
 use crate::ui_library::fmt_time;
-use egui::text::{CCursor, LayoutJob, TextFormat};
-use egui::{Align, Align2, Color32, Key, Pos2, Rect, RichText, Sense, pos2, vec2};
-use std::sync::Arc;
+use crate::stage::{CENTER, Cover, outlined};
+use egui::{Align, Align2, Color32, Key, Rect, RichText, Sense, pos2, vec2};
 use std::time::{Duration, Instant};
 
-const BREAK: f64 = 6.0;
 const COUNTDOWN: f64 = 3.0;
 
 impl KaraokeApp {
@@ -92,14 +90,14 @@ impl KaraokeApp {
         egui::CentralPanel::default().frame(egui::Frame::new().fill(t.bg)).show(ui, |ui| {
             let rect = ui.max_rect();
             let painter = ui.painter_at(rect);
-            let time = ctx.input(|i| i.time);
-            self.paint_background(&painter, rect, time);
+            let cover = self.covers.get(&ctx, &self.lib, &s.song);
+            self.paint_stage(&painter, rect, self.engine.position(), cover.as_ref().map(|c| &c.glow));
             let pos = self.engine.position() + s.song.offset;
-            let lyric_rect = self.paint_lane(&painter, rect, s, self.engine.position());
+            let lane = self.paint_lane(&painter, rect, s, self.engine.position());
             if s.lyrics.synced {
-                self.paint_synced(&painter, lyric_rect, s, pos);
+                self.paint_synced(&painter, rect, lane, cover.as_deref(), s, pos);
             } else {
-                self.paint_plain(&painter, lyric_rect, s, pos);
+                self.paint_plain(&painter, lane.map_or(rect, |l| rect.with_min_y(l.bottom())), s, pos);
             }
             self.paint_score_overlays(&painter, rect, s);
             // Click on empty stage toggles playback, like a video player.
@@ -174,7 +172,7 @@ impl KaraokeApp {
             .show(ctx, |ui| {
                 let w = ctx.content_rect().width();
                 egui::Frame::new()
-                    .fill(Color32::from_black_alpha(140))
+                    .fill(t.bar)
                     .inner_margin(egui::Margin::symmetric(20, 12))
                     .show(ui, |ui| {
                         ui.set_width(w - 40.0);
@@ -228,7 +226,7 @@ impl KaraokeApp {
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 egui::Frame::new()
-                    .fill(Color32::from_black_alpha(170))
+                    .fill(t.bar)
                     .inner_margin(egui::Margin { left: 24, right: 24, top: 14, bottom: 18 })
                     .show(ui, |ui| {
                         ui.set_width(w - 48.0);
@@ -357,154 +355,118 @@ impl KaraokeApp {
 
     // ------------------------------------------------------------ painting
 
-    fn paint_background(&self, p: &egui::Painter, rect: Rect, time: f64) {
-        p.rect_filled(rect, 0.0, self.t.bg);
-        let w = rect.width();
-        let h = rect.height();
-        let tt = time as f32 * 0.05;
-        let spots = [
-            (0.25 + 0.05 * tt.sin(), 0.3 + 0.04 * (tt * 1.3).cos(), 0.45, self.t.glow[0]),
-            (0.75 + 0.05 * (tt * 0.8).cos(), 0.7 + 0.05 * (tt * 1.1).sin(), 0.5, self.t.glow[1]),
-            (0.6 + 0.06 * (tt * 0.6).sin(), 0.2 + 0.03 * tt.cos(), 0.35, self.t.glow[2]),
-        ];
-        // Soft radial glows from stacked translucent discs.
-        for (x, y, r, c) in spots {
-            let center = pos2(rect.left() + w * x, rect.top() + h * y);
-            let radius = w.max(h) * r;
-            let steps = 14;
-            for k in 0..steps {
-                let f = 1.0 - k as f32 / steps as f32;
-                p.circle_filled(center, radius * f, c.gamma_multiply(0.09));
-            }
-        }
-    }
-
-    fn layout(&self, p: &egui::Painter, text: &str, size: f32, color: Color32, wrap: f32) -> Arc<egui::Galley> {
-        let mut job = LayoutJob::single_section(
-            text.to_string(),
-            TextFormat { font_id: self.lyric_font(size), color, ..Default::default() },
-        );
-        job.wrap.max_width = wrap;
-        job.halign = Align::Center;
-        p.layout_job(job)
-    }
-
-    fn paint_synced(&mut self, p: &egui::Painter, rect: Rect, s: &SingState, now: f64) {
-        let lines: &[Line] = &s.shown.lines;
+    /// The lyrics, like on a karaoke machine: two big lines low on the screen, the upper one to the
+    /// left and the lower one to the right, taking turns (lrc::on_screen).
+    fn paint_synced(&self, p: &egui::Painter, rect: Rect, lane: Option<Rect>, cover: Option<&Cover>, s: &SingState, now: f64) {
+        let lines = &s.shown.lines;
         let t = &self.t;
-        let w = rect.width();
-        let base = (w * 0.054).clamp(30.0, 92.0);
-        let wrap = w * 0.86;
+        let (w, h) = (rect.width(), rect.height());
         let idx = lrc::line_at(lines, now);
-        let text_at = |k: Option<usize>| k.and_then(|k| lines.get(k)).map(|l| l.text.as_str()).unwrap_or("");
-        let cur = idx.map(|i| &lines[i]);
-        let cur_has_text = cur.is_some_and(|l| !l.text.is_empty());
-
-        // While on a blank break line (or before the first line), show what comes next unsung.
-        let (prev_k, cur_k, n1_k, n2_k) = match idx {
-            Some(i) if cur_has_text => (i.checked_sub(1), Some(i), Some(i + 1), Some(i + 2)),
-            Some(i) => (i.checked_sub(1), Some(i + 1), Some(i + 2), Some(i + 3)),
-            None => (None, Some(0), Some(1), Some(2)),
-        };
-        let prog = match idx {
-            Some(i) if cur_has_text => lrc::progress(lines, i, now),
-            _ => 0.0,
-        };
+        let singing = idx.is_some_and(|i| !lines[i].text.is_empty());
 
         // Break / countdown logic.
-        let next = idx.map_or(Some(0), |i| Some(i + 1)).and_then(|k| lines.get(k));
-        let gap_start = match idx {
-            Some(i) if cur_has_text => lrc::line_end(lines, i),
-            Some(i) => lines[i].time.unwrap_or(0.0),
-            None => 0.0,
-        };
-        let past_line = idx.is_none_or(|i| !cur_has_text || now > lrc::line_end(lines, i));
-        let in_break = next.is_some_and(|n| past_line && n.time.unwrap_or(0.0) - gap_start >= BREAK);
-        let until = next.and_then(|n| n.time).map_or(f64::INFINITY, |nt| nt - now);
+        let next = idx.map_or(0, |i| i + 1);
+        let past_line = idx.is_none_or(|i| !singing || now > lrc::line_end(lines, i));
+        let in_break = past_line && next < lines.len() && lrc::is_break(lines, next);
+        let until = lines.get(next).and_then(|n| n.time).map_or(f64::INFINITY, |nt| nt - now);
         let resting = in_break && until > COUNTDOWN;
+        let title = resting && idx.is_none();
 
-        let dim = if resting { 0.35 } else { 1.0 };
-        let galleys = [
-            (text_at(prev_k), base * 0.48, t.text.gamma_multiply(0.28 * dim)),
-            (text_at(cur_k), base, t.text.gamma_multiply(dim)),
-            (text_at(n1_k), base * 0.62, t.text.gamma_multiply(0.6 * dim)),
-            (text_at(n2_k), base * 0.48, t.text.gamma_multiply(0.32 * dim)),
-        ]
-        .map(|(txt, size, color)| (self.layout(p, txt, size, color, wrap), size));
-        let gap = rect.height() * 0.025;
-        let total: f32 = galleys.iter().map(|(g, size)| g.size().y.max(size * 1.15)).sum::<f32>() + gap * 3.0;
-        let mut y = rect.center().y - total / 2.0 + rect.height() * 0.02;
-        let cx = rect.center().x;
-        for (k, (g, size)) in galleys.iter().enumerate() {
-            let pos = pos2(cx, y);
-            if k == 1 && prog > 0.0 {
-                let gold = self.layout(p, text_at(cur_k), *size, t.accent, wrap);
-                self.paint_wipe(p, rect, pos, g.clone(), gold, prog);
-            } else {
-                p.galley(pos, g.clone(), t.text);
+        // Each row keeps its height whatever it shows, so the line being sung never jumps. The room
+        // below is for the controls.
+        let size = (w * 0.064).min(h * 0.11).clamp(30.0, 124.0);
+        let row_h = size * 1.5;
+        let bottom = rect.bottom() - (h * 0.19).max(150.0);
+        let (left, right) = (rect.left() + w * 0.05, rect.right() - w * 0.05);
+        // Under the pitch lane there is no room for the title card and the lyrics at once (and the
+        // lane already shows the first words).
+        if !(title && lane.is_some()) {
+            for (row, k) in lrc::on_screen(lines, idx, in_break || !singing).into_iter().enumerate() {
+                let Some(k) = k else { continue };
+                let (x, align) = if row == 0 { (left, Align::LEFT) } else { (right, Align::RIGHT) };
+                let (g, size) = self.lay_fit(p, &lines[k].text, size, right - left, align);
+                let y = bottom - row_h * (1.5 - row as f32) - g.size().y / 2.0;
+                let prog = match idx {
+                    Some(i) if k < i => 1.0,
+                    Some(i) if k == i => lrc::progress(lines, i, now),
+                    _ => 0.0,
+                };
+                self.paint_line(p, pos2(x, y), &g, size, prog, if resting { 0.35 } else { 1.0 });
             }
-            y += g.size().y.max(size * 1.15) + gap;
         }
 
-        // Title card before the first line, ♪ during long breaks, countdown dots before singing resumes.
-        if resting {
-            let top = rect.top() + rect.height() * 0.2;
-            if idx.is_none() {
-                p.text(pos2(cx, top), Align2::CENTER_CENTER, &s.song.title, self.lyric_font(base * 0.85), t.text);
-                if !s.song.artist.is_empty() {
-                    p.text(pos2(cx, top + base * 0.85), Align2::CENTER_CENTER, &s.song.artist, egui::FontId::proportional(base * 0.4), t.muted);
-                }
-            } else {
-                p.text(pos2(cx, top), Align2::CENTER_CENTER, "♪", egui::FontId::proportional(48.0), t.accent.gamma_multiply(0.7));
-            }
+        // Title card before the first line, notes during long breaks, and countdown dots above the
+        // upper row, where the singing resumes.
+        let top = lane.map_or(rect.top() + h * 0.13, |l| l.bottom() + 18.0);
+        if title {
+            self.paint_title(p, rect, top, lane.is_some(), cover, s);
+        } else if resting {
+            self.outlined_text(p, pos2(rect.center().x, top + size * 0.6), "♪  ♪  ♪", size, t.stage_accent, 1.0);
         }
         if in_break && until <= COUNTDOWN && until > 0.0 {
-            let top = rect.top() + rect.height() * 0.24;
             for k in 0..3 {
                 if until >= COUNTDOWN - k as f64 {
-                    let x = cx + (k as f32 - 1.0) * 36.0;
-                    p.circle_filled(pos2(x, top), 9.0, t.accent);
+                    let c = pos2(left + 22.0 + k as f32 * 40.0, bottom - row_h * 2.0 - 8.0);
+                    p.circle_filled(c, 15.0, t.ink);
+                    p.circle_filled(c, 12.0, t.sung_edge);
+                    p.circle_filled(c, 8.5, t.sung);
                 }
             }
         }
     }
 
-    /// Paint `white`, then `gold` clipped to the sung part, in reading order across wrapped rows.
-    fn paint_wipe(&self, p: &egui::Painter, area: Rect, pos: Pos2, white: Arc<egui::Galley>, gold: Arc<egui::Galley>, prog: f64) {
-        p.galley(pos, white.clone(), self.t.text);
-        let n = white.text().chars().count();
-        let exact = prog * n as f64;
-        let k = exact.floor() as usize;
-        let frac = (exact - k as f64) as f32;
-        let a = white.pos_from_cursor(CCursor::new(k.min(n)));
-        let b = white.pos_from_cursor(CCursor::new((k + 1).min(n)));
-        let x = if (b.min.y - a.min.y).abs() < 1.0 { a.min.x + (b.min.x - a.min.x) * frac } else { a.min.x };
-        let top = Rect::from_min_max(pos2(area.left(), pos.y - 20.0), pos2(area.right(), pos.y + a.min.y));
-        let row = Rect::from_min_max(pos2(area.left(), pos.y + a.min.y), pos2(pos.x + x, pos.y + a.max.y + 8.0));
-        p.with_clip_rect(top.intersect(p.clip_rect())).galley(pos, gold.clone(), self.t.accent);
-        p.with_clip_rect(row.intersect(p.clip_rect())).galley(pos, gold, self.t.accent);
+    /// The song's title card: cover, title, artist, album and year.
+    fn paint_title(&self, p: &egui::Painter, rect: Rect, top: f32, small: bool, cover: Option<&Cover>, s: &SingState) {
+        let t = &self.t;
+        let (w, h) = (rect.width(), rect.height());
+        let side = if small { (h * 0.14).clamp(64.0, 130.0) } else { (h * 0.26).clamp(96.0, 280.0) };
+        let gap = if cover.is_some() { 32.0 } else { 0.0 };
+        let img = if cover.is_some() { side } else { 0.0 };
+        let size = if small { (w * 0.04).min(h * 0.07).clamp(26.0, 72.0) } else { (w * 0.064).min(h * 0.11).clamp(34.0, 112.0) };
+        let (title, size) = self.lay_fit(p, &s.song.title, size, w * 0.88 - img - gap, Align::LEFT);
+        let sub = |text: String, size: f32| (!text.is_empty()).then(|| self.lay(p, &text, size, w * 0.88 - img - gap, Align::LEFT));
+        let extra = |k: &str| s.song.extra.get(k).map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_string)).filter(|v| !v.is_empty() && v != "null");
+        let artist = sub(s.song.artist.clone(), size * 0.44);
+        let album = sub([extra("album"), extra("year")].into_iter().flatten().collect::<Vec<_>>().join(" · "), size * 0.26);
+        let below: Vec<_> = [(artist, t.stage_accent), (album, Color32::from_white_alpha(190))].into_iter().filter_map(|(g, c)| g.map(|g| (g, c))).collect();
+        let text_w = below.iter().map(|(g, _)| g.size().x).fold(title.size().x, f32::max);
+        let text_h = title.size().y + below.iter().map(|(g, _)| g.size().y + 4.0).sum::<f32>();
+        let block_h = side.max(text_h);
+        let mut x = rect.center().x - (img + gap + text_w) / 2.0;
+        if let Some(c) = cover {
+            let r = Rect::from_min_size(pos2(x, top + (block_h - side) / 2.0), vec2(side, side));
+            p.add(crate::stage::rounded(&c.image, r, 12));
+            x += side + gap;
+        }
+        let mut y = top + (block_h - text_h) / 2.0;
+        outlined(p, pos2(x, y), &title, size * 0.07, Color32::WHITE, t.ink);
+        y += title.size().y + 4.0;
+        for (g, c) in below {
+            let gh = g.size().y;
+            p.galley_with_override_text_color(pos2(x, y), g, c);
+            y += gh + 4.0;
+        }
     }
 
-    fn paint_plain(&mut self, p: &egui::Painter, rect: Rect, s: &SingState, now: f64) {
-        let t = &self.t;
+    fn paint_plain(&self, p: &egui::Painter, rect: Rect, s: &SingState, now: f64) {
         let has_text = s.shown.lines.iter().any(|l| !l.text.is_empty());
         if !has_text {
-            let c = rect.center();
-            p.text(c - vec2(0.0, 40.0), Align2::CENTER_CENTER, &s.song.title, self.lyric_font(56.0), t.text);
-            p.text(c + vec2(0.0, 10.0), Align2::CENTER_CENTER, &s.song.artist, egui::FontId::proportional(26.0), t.muted);
-            p.text(c + vec2(0.0, 70.0), Align2::CENTER_CENTER, "No lyrics yet. Add them with Edit lyrics.", egui::FontId::proportional(16.0), t.muted);
+            let top = rect.top() + rect.height() * 0.24;
+            self.paint_title(p, rect, top, false, None, s);
+            let c = pos2(rect.center().x, top + rect.height() * 0.4);
+            p.text(c, CENTER, "No lyrics yet. Add them with Edit lyrics.", egui::FontId::proportional(18.0), Color32::WHITE);
             return;
         }
-        // Unsynced: scroll the whole sheet in step with the song.
-        let size = (rect.width() * 0.032).clamp(22.0, 48.0);
+        // Unsynced: scroll the whole sheet in step with the song, above the controls.
+        let size = (rect.width() * 0.038).clamp(24.0, 60.0);
         let text: String = s.shown.lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n");
-        let g = self.layout(p, &text, size, t.text, rect.width() * 0.84);
+        let g = self.lay(p, &text, size, rect.width() * 0.84, Align::Center);
         let dur = self.engine.duration().max(1.0);
         let frac = ((now - 8.0) / (dur - 20.0).max(1.0)).clamp(0.0, 1.0) as f32;
-        let travel = g.size().y + rect.height() * 0.2;
-        let y = rect.top() + rect.height() * 0.45 - travel * frac;
-        let clip = rect.shrink2(vec2(0.0, rect.height() * 0.1));
-        p.with_clip_rect(clip).galley(pos2(rect.center().x, y), g, t.text);
+        let travel = g.size().y + rect.height() * 0.1;
+        let y = rect.top() + rect.height() * 0.4 - travel * frac;
+        let clip = Rect::from_min_max(pos2(rect.left(), rect.top() + 72.0), pos2(rect.right(), rect.bottom() - 150.0));
+        outlined(&p.with_clip_rect(clip), pos2(rect.center().x, y), &g, size * 0.07, Color32::WHITE, self.t.ink);
     }
 }
 

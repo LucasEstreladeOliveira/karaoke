@@ -57,9 +57,9 @@ Keep the mics on the home theater. Its amplifier mixes them with zero delay, and
 
 Expect a little delay going through the computer. On PipeWire, `pw-metadata -n settings 0 clock.force-quantum 128` brings it down while you sing.
 
-## The sing screen (web app)
+## The sing screen
 
-Lyrics are laid out like on a karaoke machine: two big outlined lines low on the screen, the upper one to the left and the lower one to the right. They take turns. The line being sung fills with pink, and the other row already shows the line after it. After a solo, three dots count down and the lyrics start again on the upper row. Long lines shrink to fit, then wrap.
+Lyrics are laid out like on a karaoke machine: two big outlined lines low on the screen, the upper one to the left and the lower one to the right. They take turns. The line being sung fills with pink, and the other row already shows the line after it. After a solo, three dots count down and the lyrics start again on the upper row. Long lines shrink to fit, then wrap. Both apps look the same here.
 
 ![Singing: two lines taking turns over the stage lights](docs/screenshots/sing.jpg)
 ![The library, as a wall of songs](docs/screenshots/library.jpg)
@@ -163,7 +163,7 @@ git clone <this repo> && cd Karaoke
 
 This installs build dependencies with pacman, builds a release binary to `~/.local/bin/karaoke`, adds a launcher entry (Super + Space → "Karaoke", plus a "full screen on the TV" action) and offers to install Demucs. It does not change your Hyprland config. The window class is `karaoke`, and `karaoke --fullscreen` starts straight in full screen.
 
-Colours come from the active Omarchy theme (`~/.config/omarchy/current/theme`), so the app follows `omarchy-theme-next`.
+Colours come from the active Omarchy theme (`~/.config/omarchy/current/theme`), so the app follows `omarchy-theme-next`: the sung lyrics take the theme's magenta (deepened if it is too pale to stand out) and the spotlights its accent. The stage itself stays dark, also with a light theme. Without Omarchy, it uses the colours of the web app. The lettering is built in (M PLUS Rounded 1c).
 
 ## Web version (try it on any machine)
 

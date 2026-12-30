@@ -16,24 +16,74 @@ pub struct Theme {
     pub ok: Color32,
     pub warn: Color32,
     pub err: Color32,
-    pub glow: [Color32; 3],
+    /// Lyrics already sung, and the outline around them.
+    pub sung: Color32,
+    pub sung_edge: Color32,
+    /// Outline of the lyrics still to sing.
+    pub ink: Color32,
+    /// The stage behind the lyrics, always dark: top, horizon, floor.
+    pub stage: [Color32; 3],
+    /// The accent, light enough to read on the stage.
+    pub stage_accent: Color32,
+    /// Its spotlights, from left to right.
+    pub beams: [Color32; 4],
+    /// Behind the controls in the sing view.
+    pub bar: Color32,
     pub source: String,
+}
+
+const PINK: Color32 = Color32::from_rgb(0xff, 0x24, 0x73);
+const SKY: Color32 = Color32::from_rgb(0x2f, 0xb4, 0xff);
+
+/// Pastel themes have a pink too close to the white of unsung lyrics: deepen it, same hue.
+fn vivid(c: Color32) -> Color32 {
+    let (hi, lo) = (c.r().max(c.g()).max(c.b()) as f32, c.r().min(c.g()).min(c.b()) as f32);
+    let want = hi * 0.35;
+    if lo <= want || hi - lo < 12.0 {
+        return if hi - lo < 12.0 { PINK } else { c };
+    }
+    let k = (hi - want) / (hi - lo);
+    let f = |v: u8| (hi - (hi - v as f32) * k).round() as u8;
+    Color32::from_rgb(f(c.r()), f(c.g()), f(c.b()))
 }
 
 impl Default for Theme {
     fn default() -> Self {
-        Self::from_base(hex("#0d0e12").unwrap(), hex("#eef0f4").unwrap(), hex("#ffc94a").unwrap(), "built-in")
+        // The colours of the web app (web/app.css).
+        let c = |s: &str| hex(s).unwrap();
+        Self {
+            panel: c("#131f5e"),
+            panel2: c("#1d2c78"),
+            line: c("#3447a0"),
+            muted: c("#afbaf0"),
+            ok: c("#4fe3a5"),
+            warn: c("#ffb35c"),
+            err: c("#ff7a7a"),
+            stage: [c("#070d33"), c("#10207a"), c("#060b2e")],
+            ..Self::from_base(c("#0a1445"), c("#f4f6ff"), c("#ffd91a"), None, "built-in")
+        }
     }
 }
 
 impl Theme {
-    fn from_base(bg: Color32, text: Color32, accent: Color32, source: &str) -> Self {
+    fn from_base(bg: Color32, text: Color32, accent: Color32, sung: Option<Color32>, source: &str) -> Self {
         let mix = |a: Color32, b: Color32, t: f32| {
             let l = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
             Color32::from_rgb(l(a.r(), b.r()), l(a.g(), b.g()), l(a.b(), b.b()))
         };
         let luminance = |c: Color32| 0.2126 * c.r() as f32 + 0.7152 * c.g() as f32 + 0.0722 * c.b() as f32;
+        let sung = sung.map_or(PINK, vivid);
+        let light = luminance(bg) > 128.0;
+        let stage = if light { mix(bg, Color32::BLACK, 0.82) } else { bg };
+        let ink = mix(stage, Color32::BLACK, 0.7);
         Self {
+            sung,
+            sung_edge: if luminance(sung) < 150.0 { Color32::WHITE } else { ink },
+            ink,
+            stage: [mix(stage, Color32::BLACK, 0.3), mix(stage, SKY, 0.16), mix(stage, Color32::BLACK, 0.45)],
+            stage_accent: if luminance(accent) < 130.0 { mix(accent, Color32::WHITE, 0.55) } else { accent },
+            beams: [sung, SKY, accent, SKY],
+            bar: if light { bg.gamma_multiply(0.92) } else { Color32::from_black_alpha(165) },
             bg,
             panel: mix(bg, text, 0.05),
             panel2: mix(bg, text, 0.09),
@@ -45,11 +95,6 @@ impl Theme {
             ok: Color32::from_rgb(0x5f, 0xd3, 0x9a),
             warn: Color32::from_rgb(0xf0, 0xa7, 0x5a),
             err: Color32::from_rgb(0xff, 0x6b, 0x6b),
-            glow: [
-                mix(bg, Color32::from_rgb(0x7a, 0x3c, 0xb8), 0.35),
-                mix(bg, Color32::from_rgb(0x1c, 0x6e, 0x94), 0.35),
-                mix(bg, accent, 0.18),
-            ],
             source: source.to_string(),
         }
     }
@@ -70,7 +115,7 @@ impl Theme {
             let get = |k: &str| v.get(k).and_then(|x| x.as_str()).and_then(hex);
             if let (Some(bg), Some(fg)) = (get("background"), get("foreground")) {
                 let accent = get("accent").or_else(|| get("color3")).unwrap_or(Color32::from_rgb(0xff, 0xc9, 0x4a));
-                return Some(Self::from_base(bg, fg, accent, &format!("Omarchy theme: {name}")));
+                return Some(Self::from_base(bg, fg, accent, get("color5"), &format!("Omarchy theme: {name}")));
             }
         }
         let v = read_toml(&dir.join("alacritty.toml"))?;
@@ -79,7 +124,7 @@ impl Theme {
         let bg = get("primary", "background")?;
         let fg = get("primary", "foreground")?;
         let accent = get("normal", "yellow").or_else(|| get("normal", "blue")).unwrap_or(fg);
-        Some(Self::from_base(bg, fg, accent, &format!("Omarchy theme: {name}")))
+        Some(Self::from_base(bg, fg, accent, get("normal", "magenta"), &format!("Omarchy theme: {name}")))
     }
 }
 
@@ -99,6 +144,15 @@ pub fn hex(s: &str) -> Option<Color32> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sung_lyrics_stand_out_from_white_ones() {
+        // Catppuccin's pastel pink deepens; a strong pink stays; a grey "magenta" is replaced.
+        let c = super::vivid(super::hex("#f5c2e7").unwrap());
+        assert!(c.g() < 100 && c.r() == 0xf5, "{c:?}");
+        assert_eq!(super::vivid(super::PINK), super::PINK);
+        assert_eq!(super::vivid(super::hex("#cccccc").unwrap()), super::PINK);
+    }
+
     #[test]
     fn parses_hex_forms() {
         assert_eq!(super::hex("#1a1b26"), super::hex("0x1a1b26"));

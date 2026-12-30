@@ -209,6 +209,58 @@ pub fn progress(lines: &[Line], i: usize, t: f64) -> f64 {
     ((t - start) / (end - start).max(0.2)).clamp(0.0, 1.0)
 }
 
+/// Silence this long before a line is an instrumental break.
+pub const BREAK: f64 = 6.0;
+
+/// Is there an instrumental break right before line k?
+pub fn is_break(lines: &[Line], k: usize) -> bool {
+    let from = match k.checked_sub(1) {
+        Some(b) if lines[b].text.is_empty() => lines[b].time.unwrap_or(0.0),
+        Some(b) => line_end(lines, b),
+        None => 0.0,
+    };
+    lines[k].time.unwrap_or(0.0) - from >= BREAK
+}
+
+/// The row each line is sung on (0 upper, 1 lower): they alternate, and restart after a break.
+pub fn rows_for(lines: &[Line]) -> Vec<Option<usize>> {
+    let mut last = 1;
+    (0..lines.len())
+        .map(|k| {
+            if lines[k].text.is_empty() {
+                return None;
+            }
+            last = if is_break(lines, k) { 0 } else { 1 - last };
+            Some(last)
+        })
+        .collect()
+}
+
+/// The lines on the upper and lower row: the one being sung (or, in a pause, the one to come) and
+/// the one after it. When that one restarts the rows after a break, the line before stays instead.
+pub fn on_screen(lines: &[Line], at: Option<usize>, pause: bool) -> [Option<usize>; 2] {
+    let rows = rows_for(lines);
+    let mut out = [None, None];
+    let text_from = |k: usize| (k..lines.len()).find(|&k| rows[k].is_some());
+    let first = at.map_or(0, |i| if pause { i + 1 } else { i });
+    // After the last line, it stays up.
+    let (k, pause) = match text_from(first) {
+        Some(k) => (k, pause),
+        None => match rows.iter().rposition(|r| r.is_some()) {
+            Some(k) => (k, false),
+            None => return out,
+        },
+    };
+    let row = rows[k].unwrap();
+    out[row] = Some(k);
+    out[1 - row] = match text_from(k + 1) {
+        Some(n) if rows[n] != Some(row) => Some(n),
+        _ if pause => None,
+        _ => (0..k).rev().find(|&m| rows[m].is_some()).filter(|&m| rows[m] != Some(row) && !is_break(lines, k)),
+    };
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -241,6 +293,23 @@ mod tests {
         assert!(!l.synced);
         assert_eq!(l.lines.len(), 3);
         assert_eq!(l.lines[1].text, "");
+    }
+
+    #[test]
+    fn lines_take_turns_on_two_rows() {
+        let rows = |t: &str| rows_for(&parse(t, false).lines);
+        assert_eq!(rows("[00:01]a\n[00:04]b\n[00:07]c"), [Some(0), Some(1), Some(0)]);
+        assert_eq!(rows("[00:01]a\n[00:04]b\n[00:07]c\n[00:30]d"), [Some(0), Some(1), Some(0), Some(0)]);
+        assert_eq!(rows("[00:01]a\n[00:04]\n[00:06]b"), [Some(0), None, Some(1)]);
+
+        let l = parse("[00:01]a\n[00:04]b\n[00:07]c\n[00:30]d\n[00:33]e", false).lines;
+        assert_eq!(on_screen(&l, None, true), [Some(0), Some(1)]);
+        assert_eq!(on_screen(&l, Some(1), false), [Some(2), Some(1)]);
+        assert_eq!(on_screen(&l, Some(2), false), [Some(2), Some(1)], "d waits for the break");
+        assert_eq!(on_screen(&l, Some(2), true), [Some(3), Some(4)]);
+        assert_eq!(on_screen(&l, Some(4), false), [Some(3), Some(4)]);
+        assert_eq!(on_screen(&l, Some(4), true), [Some(3), Some(4)], "the end");
+        assert_eq!(on_screen(&[], None, true), [None, None]);
     }
 
     #[test]

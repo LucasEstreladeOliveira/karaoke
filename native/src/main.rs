@@ -12,6 +12,7 @@ mod romanize;
 mod score;
 mod separation;
 mod settings;
+mod stage;
 mod theme;
 mod ui_edit;
 mod ui_library;

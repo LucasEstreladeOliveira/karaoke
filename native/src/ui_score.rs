@@ -259,17 +259,22 @@ impl KaraokeApp {
 
     // ------------------------------------------------------------ painting
 
-    /// Pitch lane across the top of the stage. Returns the area left for the lyrics.
-    pub fn paint_lane(&self, p: &egui::Painter, rect: Rect, s: &SingState, now: f64) -> Rect {
+    /// Pitch lane across the top of the stage. Returns where it is, if it is shown.
+    pub fn paint_lane(&self, p: &egui::Painter, rect: Rect, s: &SingState, now: f64) -> Option<Rect> {
         if !(self.scoring_active(s) && self.settings.lane) || s.notes.is_empty() {
-            return rect;
+            return None;
         }
         let t = &self.t;
         let lane = Rect::from_min_max(
-            pos2(rect.left() + rect.width() * 0.04, rect.top() + rect.height() * 0.08),
-            pos2(rect.right() - rect.width() * 0.04, rect.top() + rect.height() * 0.23),
+            pos2(rect.left() + rect.width() * 0.05, rect.top() + 72.0),
+            pos2(rect.right() - rect.width() * 0.05, rect.top() + 72.0 + rect.height() * 0.22),
         );
-        p.rect_filled(lane, CornerRadius::same(14), Color32::from_black_alpha(100));
+        p.rect_filled(lane, CornerRadius::same(16), t.ink.gamma_multiply(0.7));
+        for k in 1..5 {
+            let y = lane.top() + lane.height() * k as f32 / 5.0;
+            p.hline(lane.x_range(), y, (1.0, Color32::from_white_alpha(22)));
+        }
+        p.rect_stroke(lane, CornerRadius::same(16), (2.0, Color32::from_white_alpha(45)), egui::StrokeKind::Inside);
         let span = LANE_PAST + LANE_FUTURE;
         let x0 = now - LANE_PAST;
         let x = |time: f64| lane.left() + ((time - x0) / span) as f32 * lane.width();
@@ -319,13 +324,13 @@ impl KaraokeApp {
                 let mut f = v - sc.key_shift;
                 f -= 12.0 * ((f - target) / 12.0).round();
                 let good = r > 0.0 && pitch_credit(v, r, sc.key_shift, sc.level) >= 0.5;
-                let c = if good { t.accent } else { Color32::from_rgba_unmultiplied(255, 120, 120, 220) };
+                let c = if good { t.stage_accent } else { Color32::from_rgba_unmultiplied(255, 120, 120, 220) };
                 clip.circle_filled(pos2(x(i as f64 * m.hop), y(f)), 3.2, c);
             }
         }
         let px = x(now);
         clip.rect_filled(Rect::from_min_max(pos2(px - 1.0, lane.top() + 6.0), pos2(px + 1.0, lane.bottom() - 6.0)), 0.0, Color32::WHITE.gamma_multiply(0.5));
-        Rect::from_min_max(pos2(rect.left(), rect.top() + rect.height() * 0.24), pos2(rect.right(), rect.bottom() - rect.height() * 0.04))
+        Some(lane)
     }
 
     pub fn paint_score_overlays(&self, p: &egui::Painter, rect: Rect, s: &mut SingState) {
@@ -343,14 +348,15 @@ impl KaraokeApp {
             }
             let alpha = if age < 0.15 { age / 0.15 } else if age > 0.9 { 1.0 - (age - 0.9) / 0.4 } else { 1.0 };
             let color = match rating {
-                "Perfect" => t.accent,
+                "Perfect" => t.stage_accent,
                 "Great" => t.ok,
                 "Good" => Color32::from_rgb(0x8f, 0xb8, 0xff),
                 _ => t.err,
             };
             let text = if streak >= 3 { format!("{rating}  ×{streak}") } else { rating.to_string() };
-            let y = rect.top() + rect.height() * 0.4 - age * 12.0;
-            p.text(pos2(rect.center().x, y), Align2::CENTER_CENTER, text, self.lyric_font(44.0), color.gamma_multiply(alpha.clamp(0.0, 1.0)));
+            let y = rect.top() + rect.height() * 0.42 - age * 12.0;
+            let size = (rect.width() * 0.05).clamp(34.0, 84.0);
+            self.outlined_text(p, pos2(rect.center().x, y), &text, size, color, alpha.clamp(0.0, 1.0));
         }
     }
 
@@ -409,14 +415,14 @@ impl KaraokeApp {
                             ui.label(RichText::new(format!("{} · {}", s.song.title, r_level)).color(t.muted));
                         });
                         // The big row is painted by hand so the stamp and landing can scale freely.
-                        let (row, _) = ui.allocate_exact_size(egui::vec2(400.0, 96.0), egui::Sense::hover());
+                        let (row, _) = ui.allocate_exact_size(egui::vec2(400.0, 112.0), egui::Sense::hover());
                         let p = ui.painter();
                         if !done && el < BARS_AT + 3.0 * (BAR + GAP) {
                             let dots = ".".repeat(1 + ((el * 2.5) as usize % 3));
                             p.text(row.center(), Align2::CENTER_CENTER, format!("And your score is{dots:<3}"), egui::FontId::proportional(24.0), t.text);
                         } else if !done {
                             let jitter = vec2(((el * 97.0).sin() * 1.5) as f32, ((el * 71.0).cos() * 1.5) as f32);
-                            p.text(row.center() + jitter, Align2::CENTER_CENTER, card.roll_value.to_string(), self.lyric_font(64.0), t.muted);
+                            self.outlined_text(p, row.center() + jitter, &card.roll_value.to_string(), 84.0, t.muted, 1.0);
                         } else {
                             let land = 1.0 + 0.6 * (1.0 - ease_back(((el - DONE_AT) / 0.5).min(1.0)));
                             let k = ((el - DONE_AT - 0.1) / 0.45).clamp(0.0, 1.0);
@@ -434,14 +440,14 @@ impl KaraokeApp {
                                 p.add(egui::Shape::convex_polygon(box_pts, gbg.gamma_multiply(a), egui::Stroke::NONE));
                                 p.text(c, Align2::CENTER_CENTER, r.grade, egui::FontId::proportional(36.0 * gs), gfg.gamma_multiply(a));
                             }
-                            p.text(pos2(row.center().x + 40.0, row.center().y), Align2::CENTER_CENTER, r.score.to_string(), self.lyric_font(64.0 * land), t.text);
+                            self.outlined_text(p, pos2(row.center().x + 44.0, row.center().y), &r.score.to_string(), 84.0 * land, Color32::WHITE, 1.0);
                         }
                         let a = after(0.35);
                         ui.vertical_centered(|ui| {
                             visible_ui(ui, done, |ui| {
                                 let cheer = CHEERS.iter().find(|(g, _)| *g == r.grade).map(|(_, c)| *c).unwrap_or("");
                                 let cc = if matches!(r.grade, "S" | "A") { t.accent } else { t.text };
-                                ui.label(RichText::new(cheer).size(22.0).strong().color(cc.gamma_multiply(a)));
+                                ui.label(RichText::new(cheer).font(self.lyric_font(22.0)).color(cc.gamma_multiply(a)));
                                 match card.prev_best {
                                     Some(b) if r.score as u64 <= b => ui.label(RichText::new(format!("Best {b}")).color(t.muted.gamma_multiply(a))),
                                     _ => {
@@ -466,7 +472,7 @@ impl KaraokeApp {
                             visible_ui(ui, done || el >= start, |ui| {
                                 ui.horizontal(|ui| {
                                     ui.add_sized([110.0, 20.0], egui::Label::new(RichText::new(format!("{label} {w}"))));
-                                    ui.add(egui::ProgressBar::new(shown).desired_width(200.0).fill(t.accent));
+                                    ui.add(egui::ProgressBar::new(shown).desired_width(200.0).fill(t.sung));
                                     ui.label(RichText::new(format!("{:.0}%", shown * 100.0)).strong());
                                 });
                             });

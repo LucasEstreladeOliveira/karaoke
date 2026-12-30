@@ -105,6 +105,7 @@ pub struct KaraokeApp {
     pub lyric_family: FontFamily,
     pub start_fullscreen: bool,
     pub cd: Option<CdWindow>,
+    pub covers: crate::stage::Covers,
 }
 
 impl KaraokeApp {
@@ -148,6 +149,7 @@ impl KaraokeApp {
             lyric_family,
             start_fullscreen,
             cd: None,
+            covers: Default::default(),
         };
         if let Some(e) = app.engine.output_error.clone() {
             app.toast_err(e);
@@ -634,21 +636,10 @@ impl eframe::App for KaraokeApp {
     }
 }
 
-/// Look for a heavy system font for the lyrics; fall back to egui's default. A Korean font is
-/// added behind every font when one is installed, so Hangul (chosen instead of romanized
-/// lyrics, or in titles) shows as letters rather than boxes.
+/// The rounded font of the web app, built in: heavy for lyrics and titles, medium for the rest. A
+/// Korean font is added behind every font when one is installed, so Hangul (chosen instead of
+/// romanized lyrics, or in titles) shows as letters rather than boxes.
 fn install_fonts(ctx: &egui::Context) -> FontFamily {
-    let candidates = [
-        // Linux (Arch / Omarchy packages)
-        "/usr/share/fonts/inter/InterVariable.ttf",
-        "/usr/share/fonts/TTF/Inter-Bold.ttf",
-        "/usr/share/fonts/noto/NotoSans-Bold.ttf",
-        "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
-        "/usr/share/fonts/liberation/LiberationSans-Bold.ttf",
-        // macOS
-        "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
-        "/Library/Fonts/Arial Bold.ttf",
-    ];
     // (path, face index): Noto Sans CJK collections hold JP, KR, SC, TC, HK in that order.
     let korean = [
         ("/usr/share/fonts/noto-cjk/NotoSansCJK-Bold.ttc", 1),
@@ -661,13 +652,16 @@ fn install_fonts(ctx: &egui::Context) -> FontFamily {
         ("/System/Library/Fonts/Supplemental/AppleGothic.ttf", 0),
     ];
     let mut fonts = egui::FontDefinitions::default();
-    let lyrics = candidates.iter().find_map(|p| std::fs::read(p).ok());
-    let has_lyrics = lyrics.is_some();
-    if let Some(bytes) = lyrics {
-        fonts.font_data.insert("lyrics".into(), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
-        let mut fam = vec!["lyrics".to_string()];
-        fam.extend(fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default());
-        fonts.families.insert(FontFamily::Name("lyrics".into()), fam);
+    let heavy = FontFamily::Name("lyrics".into());
+    let rounded: [(&str, &'static [u8]); 2] =
+        [("rounded", include_bytes!("../assets/rounded-500.ttf")), ("rounded-heavy", include_bytes!("../assets/rounded-800.ttf"))];
+    for (name, bytes) in rounded {
+        fonts.font_data.insert(name.into(), std::sync::Arc::new(egui::FontData::from_static(bytes)));
+    }
+    // egui's own fonts stay behind them, for symbols and other scripts.
+    let fallback = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
+    for (family, name) in [(FontFamily::Proportional, "rounded"), (heavy.clone(), "rounded-heavy")] {
+        fonts.families.insert(family, std::iter::once(name.to_string()).chain(fallback.clone()).collect());
     }
     if let Some((bytes, index)) = korean.iter().find_map(|(p, i)| std::fs::read(p).ok().map(|b| (b, *i))) {
         let mut data = egui::FontData::from_owned(bytes);
@@ -678,7 +672,7 @@ fn install_fonts(ctx: &egui::Context) -> FontFamily {
         }
     }
     ctx.set_fonts(fonts);
-    if has_lyrics { FontFamily::Name("lyrics".into()) } else { FontFamily::Proportional }
+    heavy
 }
 
 fn apply_style(ctx: &egui::Context, t: &Theme) {
@@ -688,6 +682,7 @@ fn apply_style(ctx: &egui::Context, t: &Theme) {
     v.extreme_bg_color = t.panel;
     v.faint_bg_color = t.panel;
     v.override_text_color = Some(t.text);
+    v.widgets.active.fg_stroke.color = t.text; // strong text
     v.hyperlink_color = t.accent;
     v.selection.bg_fill = t.accent.gamma_multiply(0.35);
     v.selection.stroke.color = t.accent;
