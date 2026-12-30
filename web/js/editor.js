@@ -2,8 +2,11 @@
 
 import { api, esc, fmtTime, toast, syncProgress, prefs, jobLabel } from './api.js';
 import { parseLrc, toLrc, formatStamp } from './lrc.js';
+import { readMarks, writeMarks, moveMarks, quickSplit } from './duet.js';
 
 const TAP_LEAD = 0.15; // people tap a little after a line starts; pull stamps back by this much
+
+const PARTS = { A: ['1', 'Singer 1'], B: ['2', 'Singer 2'], '+': ['1+2', 'Both singers'] };
 
 /** Retime a line; its word times (from an automatic sync) move along with it. */
 function setLineTime(l, t) {
@@ -54,6 +57,11 @@ export class Editor {
             <label class="slider compact"><span>Vocal</span><input class="ed-vocal" type="range" min="0" max="1" step="0.01" value="1"></label>
             <button class="btn primary ed-tap">Tap line</button>
           </div>
+          <div class="ed-duet">
+            <span><b>Duet</b> <span class="hint">Who sings each line: click its mark, or press <kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd> (both) for the highlighted line.</span></span>
+            <button class="btn mini ed-split" title="Verses take turns, everyone sings the chorus">Quick split</button>
+            <button class="btn mini ed-unsplit">Clear</button>
+          </div>
           <div class="ed-autonote" hidden><span></span><progress max="100" hidden></progress></div>
           <ol class="ed-lines"></ol>
         </section>
@@ -83,7 +91,7 @@ export class Editor {
     seek.addEventListener('change', () => { engine.seek(Number(seek.value)); this.seeking = false; });
 
     this.ta.addEventListener('input', () => {
-      this.dirty = true;
+      this.dirty = this.pendingText = true;
       clearTimeout(this.parseTimer);
       this.parseTimer = setTimeout(() => this.fromText(), 250);
     });
@@ -93,6 +101,11 @@ export class Editor {
       const li = e.target.closest('li');
       if (!li) return;
       const i = Number(li.dataset.i);
+      if (e.target.closest('.part')) {
+        const order = [null, 'A', 'B', '+'];
+        this.mark(i, order[(order.indexOf(this.lines[i].part) + 1) % order.length]);
+        return;
+      }
       const nudge = e.target.closest('[data-nudge]');
       if (nudge) {
         const l = this.lines[i];
@@ -105,6 +118,8 @@ export class Editor {
       this.renderLines();
     });
 
+    $('.ed-split').onclick = () => { this.setParts(quickSplit(this.lines)); this.dirty = true; };
+    $('.ed-unsplit').onclick = () => { this.setParts([]); this.dirty = true; };
     $('.ed-find').onclick = () => this.openSearch();
     $('.ed-autosync').onclick = () => this.autoSync();
     $('.modal-close').onclick = () => this.closeSearch();
@@ -144,7 +159,9 @@ export class Editor {
     this.ta.value = s.lyrics || '';
     this.dirty = false;
     this.target = 0;
+    this.lines = [];
     this.fromText();
+    this.setParts(readMarks(s.duet, this.lines) ?? []);
     const firstOpen = this.lines.findIndex((l) => l.time === null);
     this.target = firstOpen >= 0 ? firstOpen : 0;
     this.renderLines();
@@ -185,8 +202,11 @@ export class Editor {
   }
 
   fromText() {
+    this.pendingText = false;
     const parsed = parseLrc(this.ta.value, { keepUnsynced: true });
-    this.lines = parsed.lines.map((l) => ({ time: l.time, text: l.text, words: l.words }));
+    const before = this.lines;
+    this.lines = parsed.lines.map((l) => ({ time: l.time, text: l.text, words: l.words, part: null }));
+    moveMarks(before.map((l) => l.part), before, this.lines).forEach((p, i) => { this.lines[i].part = p; });
     this.target = Math.min(this.target, Math.max(0, this.lines.length - 1));
     this.renderLines();
   }
@@ -197,12 +217,35 @@ export class Editor {
     this.renderLines();
   }
 
+  /** Say who sings line i: 'A', 'B', '+' (both) or null (not marked). */
+  mark(i, part) {
+    if (!this.lines[i]?.text) return;
+    this.lines[i].part = part;
+    this.dirty = true;
+    this.renderLines();
+  }
+
+  setParts(marks) {
+    this.lines.forEach((l, i) => { l.part = (l.text && marks[i]) || null; });
+    this.renderLines();
+  }
+
+  /** 1, 2, 3: mark the highlighted line and move on to the next one. */
+  markTarget(part) {
+    this.mark(this.target, part);
+    let next = this.target + 1;
+    while (next < this.lines.length && !this.lines[next].text) next++;
+    if (next < this.lines.length) { this.target = next; this.renderLines(); }
+  }
+
   renderLines() {
+    this.$('.ed-unsplit').hidden = !this.lines.some((l) => l.part);
     const now = this.engine.currentTime;
     this.list.innerHTML = this.lines.map((l, i) => `
       <li data-i="${i}" class="${i === this.target ? 'target' : ''} ${l.time === null ? 'open' : ''} ${l.text ? '' : 'break'}">
         <span class="stamp">${l.time === null ? '–' : formatStamp(l.time)}</span>
         <span class="txt">${l.text ? esc(l.text) : '<em>(break)</em>'}</span>
+        ${l.text ? `<button class="part${l.part ? ` p-${{ A: 'a', B: 'b', '+': 'both' }[l.part]}` : ''}" title="Duet: ${l.part ? PARTS[l.part][1] : 'not marked'}. Click to change" aria-label="Duet: ${l.part ? PARTS[l.part][1] : 'not marked'}">${l.part ? PARTS[l.part][0] : '·'}</button>` : '<span></span>'}
         <span class="nudges">
           <button class="btn mini" data-nudge="-0.1" title="Earlier by 0.1 s" aria-label="Earlier">−</button>
           <button class="btn mini" data-nudge="0.1" title="Later by 0.1 s" aria-label="Later">+</button>
@@ -257,7 +300,9 @@ export class Editor {
     if (!this.$('.ed-modal').hidden) { if (e.key === 'Escape') this.closeSearch(); return; }
     if (e.target.closest('input[type="text"], input[type="search"], textarea, select')) return;
     const k = e.key;
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
     if (k === ' ') { e.preventDefault(); this.engine.toggle(); }
+    else if ('123'.includes(k)) { e.preventDefault(); this.markTarget({ 1: 'A', 2: 'B', 3: '+' }[k]); }
     else if (k === 'Enter' || k === 'ArrowDown') { e.preventDefault(); this.tap(); }
     else if (k === 'Backspace') { e.preventDefault(); this.undo(); }
     else if (k === 'ArrowUp') { e.preventDefault(); this.target = Math.max(0, this.target - 1); this.renderLines(); }
@@ -268,11 +313,14 @@ export class Editor {
 
   async save(quiet = false) {
     if (!this.song) return false;
+    clearTimeout(this.parseTimer);
+    if (this.pendingText) this.fromText(); // typed just now
     try {
       const updated = await api.update(this.song.id, {
         title: this.$('.ed-title').value,
         artist: this.$('.ed-artist').value,
         lyrics: this.ta.value,
+        duet: writeMarks(this.lines.map((l) => l.part), this.lines),
       });
       const wasSyncing = ['queued', 'running'].includes(this.song.sync?.state);
       this.song = { ...this.song, ...updated };

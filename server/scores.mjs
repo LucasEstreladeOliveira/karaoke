@@ -33,7 +33,7 @@ const better = (a, b) => b.score - a.score || (a.at < b.at ? -1 : a.at > b.at ? 
 export class Scores {
   constructor(file) {
     this.file = file;
-    this.data = { version: 1, current: null, singers: [], performances: [] };
+    this.data = { version: 1, current: null, second: null, singers: [], performances: [] };
     this.writing = Promise.resolve();
   }
 
@@ -43,6 +43,7 @@ export class Scores {
       this.data = {
         version: 1,
         current: typeof d.current === 'string' ? cleanName(d.current) || null : null,
+        second: typeof d.second === 'string' ? cleanName(d.second) || null : null,
         singers: Array.isArray(d.singers) ? d.singers.filter((s) => cleanName(s?.name)) : [],
         performances: Array.isArray(d.performances) ? d.performances.filter((p) => p && typeof p.score === 'number' && cleanName(p.singer)) : [],
       };
@@ -82,10 +83,13 @@ export class Scores {
     return s;
   }
 
-  /** Pick who sings next (remembered across songs and restarts). */
-  async choose(name) {
+  /**
+   * Pick who sings next (remembered across songs and restarts). `second` is the second singer of a
+   * duet, remembered apart.
+   */
+  async choose(name, { second = false } = {}) {
     const s = this.ensureSinger(name);
-    this.data.current = s.name;
+    this.data[second ? 'second' : 'current'] = s.name;
     await this.save();
     return this.singers();
   }
@@ -104,7 +108,8 @@ export class Scores {
     const list = this.data.singers.map((s) => ({ name: s.name, ...(stats.get(nameKey(s.name)) ?? { sung: 0, best: null, last: null }), added: s.added }));
     list.sort((a, b) => (b.last ?? b.added ?? '').localeCompare(a.last ?? a.added ?? '') || a.name.localeCompare(b.name));
     const current = this.singer(this.data.current)?.name ?? null;
-    return { current, singers: list };
+    const second = this.singer(this.data.second)?.name ?? null;
+    return { current, second, singers: list };
   }
 
   /** Top performances of a song at one difficulty. */
@@ -141,9 +146,11 @@ export class Scores {
       words: part(p.words),
       at: new Date().toISOString(),
     };
+    // A duet: the score is for this singer's own lines and the shared ones.
+    if (p.duetWith) entry.duetWith = this.ensureSinger(p.duetWith).name;
     this.data.performances.push(entry);
     if (this.data.performances.length > MAX_PERFORMANCES) this.data.performances.splice(0, this.data.performances.length - MAX_PERFORMANCES);
-    this.data.current = singer.name;
+    this.data[p.second ? 'second' : 'current'] = singer.name;
     await this.save();
     const all = this.data.performances.filter((x) => x.songId === p.songId && x.level === level).sort(better);
     const rank = all.findIndex((x) => x.id === entry.id) + 1;
@@ -228,8 +235,12 @@ export class Scores {
     if (target && target !== s) this.data.singers = this.data.singers.filter((x) => x !== s);
     else s.name = clean;
     const k = nameKey(from);
-    for (const p of this.data.performances) if (nameKey(p.singer) === k) p.singer = name;
+    for (const p of this.data.performances) {
+      if (nameKey(p.singer) === k) p.singer = name;
+      if (p.duetWith && nameKey(p.duetWith) === k) p.duetWith = name;
+    }
     if (nameKey(this.data.current) === k) this.data.current = name;
+    if (this.data.second && nameKey(this.data.second) === k) this.data.second = name;
     await this.save();
     return name;
   }
@@ -242,6 +253,7 @@ export class Scores {
     this.data.singers = this.data.singers.filter((x) => x !== s);
     if (scores) this.data.performances = this.data.performances.filter((p) => nameKey(p.singer) !== k);
     if (nameKey(this.data.current) === k) this.data.current = null;
+    if (this.data.second && nameKey(this.data.second) === k) this.data.second = null;
     await this.save();
   }
 }

@@ -92,6 +92,23 @@ Pick a difficulty in **Mic & score**. The note bars in the pitch lane get thinne
 
 While you sing, each lyric line gets a rating (Perfect, Great, Good, Miss), but the score stays secret until the end. Then comes the reveal: a drumroll, the three parts filling up, the number spinning to a stop, your grade (S ≥ 90, A ≥ 80, B ≥ 65, C ≥ 50, D) and confetti for the best results. Click or press any key to skip it. The best score (and its level) shows in the library. Raise *Delay correction* if your dots in the pitch lane trail the notes.
 
+### Duets: two mics, two scores (web app)
+
+Two people sing one song, each with their own lines, pitch lane and score.
+
+1. **Plug in two mics.** Either both into one USB audio interface (the first singer on the **left** channel, input 1, and the second on the **right**, input 2), or as two separate inputs, such as two USB mics. With a home theater, its *mic out* carries both voices mixed, so for a duet connect the mics (or a separate output per mic) to the interface instead.
+2. **Turn on *Duet: two mics, two scores*** in **Mic & score** and choose the second mic: *Same input: left and right channel*, or another input. The two meters show which mic is which.
+3. **Pick both singers.** The second one gets a **🎤 name** button too (or **Shift+S**).
+
+Each lyric line has its singer's colour and name: pink for the first, blue for the second, green for both. Each singer has a pitch lane, and gets ratings and a score only for their own lines and the shared ones, so staying silent while the other sings costs nothing. Both scores are revealed side by side and saved under each name (marked *duet* on the song's top 5).
+
+**Who sings what** is set in the lyrics editor: click a line's mark, or press **1**, **2** or **3** (both) for the highlighted line. **Quick split** shares out the whole song: verses take turns, everyone sings the chorus. Songs without marks use the same split. The marks are kept in the song's `meta.json` (`"duet": "AABB++"`, one letter per sung line), so `lyrics.lrc` stays a standard LRC file.
+
+With only one mic plugged in, or if the second one is unplugged, duets turn off with a short note and the song is scored for one singer. With two mics on one input, the browser's echo cancellation is off, so in the *This computer* setup use headphones or keep the music low. Duets need timed lyrics. The Linux app doesn't have duets yet: it scores one singer, and leaves the marks alone.
+
+![A duet: each line in its singer's colour, and a pitch lane each](docs/screenshots/duet.jpg)
+![Both scores revealed side by side](docs/screenshots/duet-reveal.gif)
+
 The reference melody is read from the separated vocal track and cached in the song's `melody.json`.
 
 ### Singers and high scores (web app)

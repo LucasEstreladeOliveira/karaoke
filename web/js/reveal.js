@@ -117,9 +117,9 @@ function confetti(canvas, colors) {
 
 /**
  * Play the reveal inside a card built by the sing view.
- * r = scorer.result(); newBest = a first or a personal best; record = beat the song's record.
+ * results = scorer.result() per singer: one, or two side by side for a duet. newBest = a first or a personal best; record = beat the song's record.
  */
-export function revealScore(card, r, { ctx, newBest, record = false }) {
+export function revealScore(card, results, { ctx, newBest, record = false }) {
   const box = card.querySelector('.sc-box');
   const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
   const sfx = reduced ? null : sounds(ctx);
@@ -133,7 +133,8 @@ export function revealScore(card, r, { ctx, newBest, record = false }) {
     wake = () => { clearTimeout(id); timers.delete(id); res(); };
   });
   const stage = (name) => { box.dataset.stage = name; };
-  const scoreEl = box.querySelector('.sc-score');
+  const scoreEls = [...box.querySelectorAll('.sc-score')];
+  const top = Math.max(...results.map((r) => r.score));
   const bars = [...box.querySelectorAll('.sc-bar')];
   const pct = (x) => `${Math.round(x * 100)}%`;
 
@@ -142,9 +143,9 @@ export function revealScore(card, r, { ctx, newBest, record = false }) {
       b.querySelector('i').style.width = b.dataset.value;
       b.querySelector('b').textContent = b.dataset.value;
     }
-    scoreEl.textContent = String(r.score);
+    scoreEls.forEach((el, k) => { el.textContent = String(results[k].score); });
     stage('done');
-    if (!skipped && (r.score >= 80 || newBest || record)) {
+    if (!skipped && (top >= 80 || newBest || record)) {
       const css = getComputedStyle(document.documentElement);
       const colors = ['--accent', '--ok', '--err'].map((v) => css.getPropertyValue(v).trim()).filter(Boolean);
       const burst = () => confetti(card.querySelector('.sc-confetti'), [...colors, '#8fb8ff', '#ffffff', '#c792ea']);
@@ -176,17 +177,20 @@ export function revealScore(card, r, { ctx, newBest, record = false }) {
     stage('tease');
     await wait(1500);
     stage('bars');
-    for (const b of bars) {
+    // Bar by bar; in a duet, the same bar of both singers together.
+    const sets = scoreEls.map((el) => [...el.closest('.sc-left').querySelectorAll('.sc-bar')]);
+    for (let n = 0; n < Math.max(...sets.map((s) => s.length)); n++) {
       if (skipped) break;
-      const target = Number(b.dataset.raw);
-      const fill = b.querySelector('i'), label = b.querySelector('b');
+      const now = sets.map((s) => s[n]).filter(Boolean);
       const t0 = performance.now(), D = 650;
       let lastTick = 0;
       while (!skipped) {
         const p = Math.min(1, (performance.now() - t0) / D);
-        const v = target * (1 - (1 - p) ** 3);
-        fill.style.width = pct(v);
-        label.textContent = pct(v);
+        for (const b of now) {
+          const v = Number(b.dataset.raw) * (1 - (1 - p) ** 3);
+          b.querySelector('i').style.width = pct(v);
+          b.querySelector('b').textContent = pct(v);
+        }
         if (performance.now() - lastTick > 70 && p < 1) { sfx?.tick(); lastTick = performance.now(); }
         if (p >= 1) break;
         await new Promise((res) => requestAnimationFrame(res));
@@ -203,12 +207,14 @@ export function revealScore(card, r, { ctx, newBest, record = false }) {
       if (p >= 1) break;
       // Wild at first, then closing in on the real score.
       const spread = p < 0.55 ? 100 : Math.max(2, 45 * (1 - p) ** 1.5);
-      const v = p < 0.55 ? Math.floor(Math.random() * 101) : r.score + Math.round((Math.random() * 2 - 1) * spread);
-      scoreEl.textContent = String(Math.max(0, Math.min(100, v)));
+      scoreEls.forEach((el, k) => {
+        const v = p < 0.55 ? Math.floor(Math.random() * 101) : results[k].score + Math.round((Math.random() * 2 - 1) * spread);
+        el.textContent = String(Math.max(0, Math.min(100, v)));
+      });
       await wait(45 + 230 * p * p);
     }
     if (skipped) return finish();
-    sfx?.finale(r.score >= 65 || record);
+    sfx?.finale(top >= 65 || record);
     if (record) sfx?.fanfare();
     finish();
   })();

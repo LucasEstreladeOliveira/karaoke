@@ -692,7 +692,10 @@ async function handleApi(req, res, url) {
   if (parts[0] === 'singers') {
     const name = parts[1] ? decodeURIComponent(parts[1]) : null;
     if (!name && req.method === 'GET') return send(res, 200, scores.singers());
-    if (!name && req.method === 'POST') return send(res, 200, await scores.choose((await readJson(req)).name));
+    if (!name && req.method === 'POST') {
+      const body = await readJson(req);
+      return send(res, 200, await scores.choose(body.name, { second: body.second === true }));
+    }
     if (name && !parts[2] && req.method === 'GET') {
       const page = scores.page(name);
       return page ? send(res, 200, page) : send(res, 404, { error: 'No such singer' });
@@ -795,6 +798,10 @@ async function handleApi(req, res, url) {
       if (typeof body.artist === 'string') meta.artist = body.artist.trim().slice(0, 200);
       if (typeof body.offset === 'number' && Number.isFinite(body.offset)) meta.offset = Math.max(-30, Math.min(30, body.offset));
       if (typeof body.duration === 'number' && Number.isFinite(body.duration)) meta.duration = body.duration;
+      // Duet marks: who sings each line (web/js/duet.js). Lyrics replaced by others drop them.
+      const lyricsBefore = typeof body.lyrics === 'string' ? await readLyrics(id) : '';
+      if (body.duet === null || (body.duet === undefined && typeof body.lyrics === 'string' && wantsAutoSync(lyricsBefore, body.lyrics))) delete meta.duet;
+      else if (typeof body.duet === 'string' && /^[AB+]{1,5000}$/.test(body.duet)) meta.duet = body.duet;
       if (body.lastScore && typeof body.lastScore.score === 'number') {
         const entry = { score: Math.max(0, Math.min(100, Math.round(body.lastScore.score))), grade: String(body.lastScore.grade || '').slice(0, 2), at: new Date().toISOString() };
         if (['easy', 'medium', 'hard', 'expert'].includes(body.lastScore.level)) entry.level = body.lastScore.level;
@@ -804,7 +811,7 @@ async function handleApi(req, res, url) {
       await writeMeta(meta);
       if (`${meta.title}\n${meta.artist}` !== named) queueDetails(id, true); // renamed: look its details up again
       if (typeof body.lyrics === 'string') {
-        const before = await readLyrics(id);
+        const before = lyricsBefore;
         const next = body.lyrics.slice(0, 500_000);
         await fsp.writeFile(path.join(songDir(id), 'lyrics.lrc'), next);
         // New lyrics (first ones, or different ones): sync them to the recording in the background.

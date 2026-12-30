@@ -34,7 +34,7 @@ export const api = {
   queueMove: (item, index) => fetch(`/api/queue/${item}/move`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ index }) }).then(json),
   queueStart: (item) => fetch(`/api/queue/${item}/start`, { method: 'POST' }).then(json),
   singers: () => fetch('/api/singers').then(json),
-  chooseSinger: (name) => fetch('/api/singers', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name }) }).then(json),
+  chooseSinger: (name, second = false) => fetch('/api/singers', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name, second }) }).then(json),
   singer: (name) => fetch(`/api/singers/${encodeURIComponent(name)}`).then(json),
   renameSinger: (name, to) => fetch(`/api/singers/${encodeURIComponent(name)}`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: to }) }).then(json),
   removeSinger: (name) => fetch(`/api/singers/${encodeURIComponent(name)}?scores=1`, { method: 'DELETE' }).then(json),

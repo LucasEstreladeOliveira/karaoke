@@ -8,6 +8,10 @@
 //            so monitoring stays off.
 //   computer No home theater: a USB mic straight into the computer, music on its speakers or
 //            headphones. Echo cancellation keeps the music out of the mic so it isn't scored.
+//
+// Duets listen to two mics, one `Ear` each: the left and right channels of one input (a USB audio
+// interface with two mics), or two separate inputs. If the second mic isn't there, or goes away,
+// duets turn themselves off and `onDuetOff` gets a short note saying why.
 
 import { resampleTo16k, yin, NEEDED, RATE } from './pitch.js';
 
@@ -19,88 +23,32 @@ export const SETUPS = {
 const DEFAULTS = {
   setup: 'computer', deviceId: '', enabled: false, monitor: false,
   volume: 0.9, reverb: 0.25, scoring: true, level: 'medium', delayMs: 0, lane: true, words: true,
+  duet: false, second: '', // second mic: 'split' (right channel), a device id, or '' to work it out
 };
 
-export class Mic {
+const ONE_MIC_READS = 40; // this many readings in a row with the same sound on both channels: it is one mic
+
+/** What one singer's mic hears. */
+class Ear {
   constructor(ctx) {
     this.ctx = ctx;
-    this.stream = null;
-    this.source = null;
     this.analyser = ctx.createAnalyser();
     this.analyser.fftSize = 4096;
     this.buf = new Float32Array(this.analyser.fftSize);
-    this.input = ctx.createGain();
     this.tap = ctx.createGain(); // the raw mic, for recording sung lines (word check)
-    this.dry = ctx.createGain();
-    this.wet = ctx.createGain();
-    this.reverb = ctx.createConvolver();
-    this.reverb.buffer = impulse(ctx, 2.2, 3.0);
-    this.out = ctx.createGain();
-    this.input.connect(this.dry).connect(this.out);
-    this.input.connect(this.reverb).connect(this.wet).connect(this.out);
-    this.out.connect(ctx.destination);
-    this.settings = { ...DEFAULTS, ...load() };
-    if (this.settings.easy === true && !load().level) this.settings.level = 'easy'; // older setting
     this.level = 0;
-    this._apply();
+    this.track = null;
   }
 
-  static async devices() {
-    const all = await navigator.mediaDevices.enumerateDevices();
-    return all.filter((d) => d.kind === 'audioinput');
-  }
-
-  get on() { return !!this.stream; }
-
-  async enable(deviceId = this.settings.deviceId) {
-    this.disable(false);
-    const setup = SETUPS[this.settings.setup] || SETUPS.computer;
-    this.stream = await navigator.mediaDevices.getUserMedia({
-      audio: {
-        deviceId: deviceId ? { exact: deviceId } : undefined,
-        echoCancellation: setup.echoCancellation,
-        noiseSuppression: false,
-        autoGainControl: false,
-        latency: 0,
-        channelCount: 1,
-      },
-    });
-    this.source = this.ctx.createMediaStreamSource(this.stream);
-    this.source.connect(this.analyser);
-    this.source.connect(this.tap);
-    this.source.connect(this.input);
-    this.settings.enabled = true;
-    this.settings.deviceId = deviceId || '';
-    save(this.settings);
-    if (this.ctx.state !== 'running') await this.ctx.resume();
-  }
-
-  disable(persist = true) {
-    this.source?.disconnect();
-    this.stream?.getTracks().forEach((t) => t.stop());
-    this.source = this.stream = null;
-    this.level = 0;
-    if (persist) { this.settings.enabled = false; save(this.settings); }
-  }
-
-  /** Change setup; the input is reopened because echo cancellation differs. */
-  async setSetup(name) {
-    this.settings.setup = name;
-    this.settings.monitor = SETUPS[name].monitor;
-    this._apply();
-    save(this.settings);
-    if (this.stream) await this.enable();
-  }
-
-  set(key, value) {
-    this.settings[key] = value;
-    this._apply();
-    save(this.settings);
+  connect(node, channel, track) {
+    node.connect(this.analyser, channel);
+    node.connect(this.tap, channel);
+    this.track = track;
   }
 
   /** Current sung pitch as a MIDI note, or null. Also updates `level` (0..1) for the meter. */
-  readPitch() {
-    if (!this.stream) return null;
+  read() {
+    if (!this.track) return null;
     this.analyser.getFloatTimeDomainData(this.buf);
     const need = Math.ceil((NEEDED + 8) * this.ctx.sampleRate / RATE);
     const tail = this.buf.subarray(this.buf.length - need);
@@ -112,24 +60,206 @@ export class Mic {
     return yin(x, x.length - NEEDED, { threshold: 0.15, gate: 0.006 });
   }
 
+  get latency() { return this.track?.getSettings?.().latency || 0.01; }
+}
+
+/**
+ * Are these two channels really one mic? Many USB mics send the same sound on both. Null when too
+ * quiet to tell. One silent channel is no sign: the other singer may have their mic muted.
+ */
+export function oneMic(left, right) {
+  let peak = 0, diff = 0;
+  for (let i = 0; i < left.length; i++) {
+    peak = Math.max(peak, Math.abs(left[i]), Math.abs(right[i]));
+    diff = Math.max(diff, Math.abs(left[i] - right[i]));
+  }
+  return peak < 0.005 ? null : diff < peak * 0.001;
+}
+
+export class Mic {
+  constructor(ctx) {
+    this.ctx = ctx;
+    this.streams = [];
+    this.nodes = [];
+    this.ears = [new Ear(ctx), new Ear(ctx)];
+    this.duet = false;       // two mics are being listened to
+    this.duetNote = '';      // why not, when it was asked for
+    this.onDuetOff = null;
+    this.input = ctx.createGain();
+    this.input.channelCount = 1; // two mics are mixed, not left and right
+    this.input.channelCountMode = 'explicit';
+    this.dry = ctx.createGain();
+    this.wet = ctx.createGain();
+    this.reverb = ctx.createConvolver();
+    this.reverb.buffer = impulse(ctx, 2.2, 3.0);
+    this.out = ctx.createGain();
+    this.input.connect(this.dry).connect(this.out);
+    this.input.connect(this.reverb).connect(this.wet).connect(this.out);
+    this.out.connect(ctx.destination);
+    this.settings = { ...DEFAULTS, ...load() };
+    if (this.settings.easy === true && !load().level) this.settings.level = 'easy'; // older setting
+    this._apply();
+  }
+
+  static async devices() {
+    const all = await navigator.mediaDevices.enumerateDevices();
+    return all.filter((d) => d.kind === 'audioinput');
+  }
+
+  /** Inputs that could be a second mic, next to the one in use. */
+  async otherDevices() {
+    const track = this.ears[0].track?.getSettings?.() ?? {};
+    const alias = !track.deviceId || track.deviceId === 'default';
+    return (await Mic.devices()).filter((d) => d.deviceId && !['default', 'communications'].includes(d.deviceId)
+      && d.deviceId !== track.deviceId && !(alias && track.groupId && d.groupId === track.groupId));
+  }
+
+  get on() { return !!this.streams.length; }
+
+  _open(deviceId, stereo = false) {
+    const setup = SETUPS[this.settings.setup] || SETUPS.computer;
+    return navigator.mediaDevices.getUserMedia({
+      audio: {
+        deviceId: deviceId ? { exact: deviceId } : undefined,
+        echoCancellation: setup.echoCancellation && !stereo, // it would mix the two mics together
+        noiseSuppression: false,
+        autoGainControl: false,
+        latency: 0,
+        channelCount: stereo ? { ideal: 2 } : 1,
+      },
+    });
+  }
+
+  async enable(deviceId = this.settings.deviceId) {
+    this.disable(false);
+    const run = this.run = Symbol('mic');
+    const s = this.settings;
+    const trySplit = s.duet && (!s.second || s.second === 'split');
+    let first = await this._open(deviceId, trySplit), second = null;
+    const stop = (...all) => all.forEach((x) => x?.getTracks().forEach((t) => t.stop()));
+    const split = trySplit && (first.getAudioTracks()[0].getSettings?.().channelCount ?? 1) >= 2;
+    this.duetNote = '';
+    try {
+      if (trySplit && !split) { stop(first); first = await this._open(deviceId); }
+      this.ears[0].track = first.getAudioTracks()[0];
+      if (s.duet && !split) {
+        const others = await this.otherDevices().catch(() => []);
+        const pick = others.find((d) => d.deviceId === s.second) ?? (s.second === 'split' ? null : others[0]);
+        if (pick) second = await this._open(pick.deviceId).catch(() => null);
+        if (!second) {
+          this.duetNote = s.second === 'split' && others.length
+            ? 'Duet is off: this input has one channel. Choose another input as the second mic.'
+            : 'Duet is off: it needs a second mic, and only one is plugged in.';
+        }
+      }
+    } catch (e) { stop(first, second); this.ears[0].track = null; throw e; }
+    if (this.run !== run) { stop(first, second); return; } // switched again meanwhile
+
+    this.streams = second ? [first, second] : [first];
+    this.nodes = this.streams.map((x) => this.ctx.createMediaStreamSource(x));
+    for (const n of this.nodes) n.connect(this.input);
+    this.duet = split || !!second;
+    this.split = split;
+    this.same = 0;
+    if (split) {
+      const sides = this.ctx.createChannelSplitter(2);
+      this.nodes[0].connect(sides);
+      this.nodes.push(sides);
+      this.ears.forEach((ear, k) => ear.connect(sides, k, first.getAudioTracks()[0]));
+    } else {
+      this.streams.forEach((x, k) => this.ears[k].connect(this.nodes[k], 0, x.getAudioTracks()[0]));
+    }
+    // Only fires when the mic goes away by itself, not when it is turned off here.
+    second?.getAudioTracks()[0].addEventListener('ended', () => this._duetOff('Duet is off: the second mic was unplugged.'));
+
+    s.enabled = true;
+    s.deviceId = deviceId || '';
+    if (s.duet && !this.duet) s.duet = false;
+    save(s);
+    if (this.ctx.state !== 'running') await this.ctx.resume();
+    if (this.duetNote) this.onDuetOff?.(this.duetNote);
+  }
+
+  disable(persist = true) {
+    this.run = null;
+    for (const n of this.nodes) n.disconnect();
+    for (const x of this.streams) x.getTracks().forEach((t) => t.stop());
+    for (const ear of this.ears) { ear.track = null; ear.level = 0; }
+    this.nodes = [];
+    this.streams = [];
+    this.duet = false;
+    if (persist) { this.settings.enabled = false; save(this.settings); }
+  }
+
+  /** Turn duets on or off, and say where the second mic is. Reopens the input. */
+  async setDuet(on, second = this.settings.second) {
+    this.settings.duet = on;
+    this.settings.second = second;
+    this.duetNote = '';
+    save(this.settings);
+    if (this.on) await this.enable();
+  }
+
+  /** The second mic is gone: carry on with the first one. */
+  _duetOff(note) {
+    if (!this.duet) return;
+    this.duet = false;
+    this.settings.duet = false;
+    save(this.settings);
+    this.duetNote = note;
+    if (this.split) { // one mic on two channels: listen to both again
+      for (const ear of this.ears) this.nodes[1].disconnect(ear.analyser), this.nodes[1].disconnect(ear.tap);
+      this.ears[0].connect(this.nodes[0], 0, this.streams[0].getAudioTracks()[0]);
+    }
+    this.ears[1].track = null;
+    this.ears[1].level = 0;
+    this.onDuetOff?.(note);
+  }
+
+  /** Change setup; the input is reopened because echo cancellation differs. */
+  async setSetup(name) {
+    this.settings.setup = name;
+    this.settings.monitor = SETUPS[name].monitor;
+    this._apply();
+    save(this.settings);
+    if (this.on) await this.enable();
+  }
+
+  set(key, value) {
+    this.settings[key] = value;
+    this._apply();
+    save(this.settings);
+  }
+
+  /** What each singer is singing now: a MIDI note or null, one per mic. */
+  read() {
+    if (!this.on) return [null];
+    if (!this.duet) return [this.ears[0].read()];
+    const notes = this.ears.map((e) => e.read());
+    if (this.split) {
+      const one = oneMic(this.ears[0].buf, this.ears[1].buf);
+      if (one !== null) this.same = one ? this.same + 1 : 0;
+      if (this.same >= ONE_MIC_READS) {
+        this._duetOff('Duet is off: this input sends the same mic on both channels.');
+        return [notes[0] ?? notes[1]];
+      }
+    }
+    return notes;
+  }
+
   /** How far behind the music the analysed voice is, in seconds. */
-  get scoreDelay() {
-    const track = this.stream?.getAudioTracks()[0];
-    const inLat = track?.getSettings?.().latency || 0.01;
-    const window = NEEDED / 2 / RATE;
-    return inLat + window + this.settings.delayMs / 1000;
+  scoreDelay(k = 0) {
+    return this.ears[k].latency + NEEDED / 2 / RATE + this.settings.delayMs / 1000;
   }
 
   /** How long after being sung a mic sample reaches the audio graph, in seconds. */
-  get inputDelay() {
-    const track = this.stream?.getAudioTracks()[0];
-    return (track?.getSettings?.().latency || 0.01) + this.settings.delayMs / 1000;
+  inputDelay(k = 0) {
+    return this.ears[k].latency + this.settings.delayMs / 1000;
   }
 
   /** Delay of the monitored voice through the speakers, in milliseconds. */
   get latencyMs() {
-    const track = this.stream?.getAudioTracks()[0];
-    const inLat = track?.getSettings?.().latency || 0;
+    const inLat = this.ears[0].track?.getSettings?.().latency || 0;
     return Math.round((inLat + (this.ctx.baseLatency || 0) + (this.ctx.outputLatency || 0)) * 1000);
   }
 

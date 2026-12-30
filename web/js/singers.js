@@ -28,10 +28,12 @@ const pct = (x) => (x == null ? '—' : `${Math.round(x * 100)}%`);
  * view; the chosen name is remembered by the server, so the next song starts with it.
  */
 export class SingerPicker {
-  constructor(root, { onChange } = {}) {
+  constructor(root, { onChange, second = false } = {}) {
     this.root = root; // the sing view
-    this.el = root.querySelector('.singer-pick');
-    this.chip = root.querySelector('.singer-btn');
+    this.second = second; // the second singer of a duet
+    const which = second ? '.two' : ':not(.two)';
+    this.el = root.querySelector(`.singer-pick${which}`);
+    this.chip = root.querySelector(`.singer-btn${which}`);
     this.onChange = onChange;
     this.name = null;     // who sings this song
     this.list = [];
@@ -51,19 +53,19 @@ export class SingerPicker {
     try {
       const r = await api.singers();
       this.list = r.singers;
-      this.set(r.current);
+      this.set(this.second ? r.second : r.current);
     } catch { /* the server will say so elsewhere */ }
   }
 
   set(name) {
     this.name = name || null;
-    this.chip.textContent = this.name ? `🎤 ${this.name}` : '🎤 Who’s singing?';
-    this.chip.title = 'Change who is singing (S)';
+    this.chip.textContent = this.name ? `🎤 ${this.name}` : this.second ? '🎤 Singer 2?' : '🎤 Who’s singing?';
+    this.chip.title = this.second ? 'Change the second singer (Shift+S)' : 'Change who is singing (S)';
     this.onChange?.(this.name);
   }
 
   /** Who the score goes to. */
-  get singer() { return this.name || GUEST; }
+  get singer() { return this.name || (this.second ? `${GUEST} 2` : GUEST); }
 
   /** Show the list. `then` runs after a choice (the sing view starts the song with it). */
   async open({ then = null } = {}) {
@@ -89,7 +91,7 @@ export class SingerPicker {
       </button>`).join('');
     this.el.innerHTML = `
       <div class="sp-box" role="dialog" aria-label="Who's singing?">
-        <h2>Who’s singing?</h2>
+        <h2>${this.second ? 'Who’s the second singer?' : 'Who’s singing?'}</h2>
         ${names ? `<div class="sp-names">${names}</div>` : '<p class="hint">Add the first singer. Scores are saved under their name.</p>'}
         <form class="sp-form">
           <input class="sp-new" type="text" maxlength="30" placeholder="New singer" aria-label="New singer's name" autocomplete="off" spellcheck="false">
@@ -104,9 +106,9 @@ export class SingerPicker {
 
   async choose(name) {
     try {
-      const r = await api.chooseSinger(name);
+      const r = await api.chooseSinger(name, this.second);
       this.list = r.singers;
-      this.set(r.current);
+      this.set(this.second ? r.second : r.current);
     } catch (e) {
       toast(e.message, 'error');
       return;
@@ -158,7 +160,7 @@ export function boardHtml(b) {
   const rows = b.top.map((p, i) => `
     <li class="${p.id === b.entry.id ? 'me' : ''}" style="--i:${i}">
       <span class="rk">${i === 0 ? '🏆' : i + 1}</span>
-      <a href="${singerHref(p.singer)}" class="who">${esc(p.singer)}</a>
+      <a href="${singerHref(p.singer)}" class="who"${p.duetWith ? ` title="Duet with ${esc(p.duetWith)}"` : ''}>${esc(p.singer)}${p.duetWith ? ' <small>duet</small>' : ''}</a>
       <span class="day">${when(p.at)}</span>
       <b>${p.score}</b>
     </li>`).join('');
@@ -235,7 +237,7 @@ export class SingersView {
     const best = p.best.map((x) => `
       <tr>
         <td class="sc">${x.score}<small>${esc(x.grade)}</small></td>
-        <td>${songLink(x)}<small>${esc(x.artist)}</small></td>
+        <td>${songLink(x)}<small>${esc(x.artist)}${x.duetWith ? ` · duet with ${esc(x.duetWith)}` : ''}</small></td>
         <td>${LEVEL_NAMES[x.level]}</td>
         <td>${x.rank === 1 ? '<span class="tag rec">🏆 Record</span>' : `#${x.rank}`}</td>
         <td class="day">${when(x.at)}</td>

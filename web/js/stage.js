@@ -34,6 +34,25 @@ export class Stage {
     window.addEventListener('resize', () => this._fitAll());
     document.fonts?.ready.then(() => this._fitAll());
     this.synced = false;
+    this.parts = null;
+    this.names = ['', ''];
+  }
+
+  /** A duet: who sings each line ('A', 'B' or '+'), and the two names. Null for one singer. */
+  setParts(parts, names = ['', '']) {
+    this.parts = parts;
+    this.names = names;
+    this.root.classList.toggle('duet', !!parts);
+    for (const row of this.rows) this._paintPart(row);
+  }
+
+  _paintPart(row) {
+    const part = row.line === null ? null : this.parts?.[row.line];
+    row.el.classList.toggle('p-a', part === 'A');
+    row.el.classList.toggle('p-b', part === 'B');
+    row.el.classList.toggle('p-both', part === '+');
+    if (part) row.el.dataset.who = part === '+' ? 'Both' : this.names[part === 'A' ? 0 : 1];
+    else delete row.el.dataset.who;
   }
 
   setLyrics(parsed, { title = '', artist = '', album = '', year = '', cover = null } = {}) {
@@ -141,6 +160,7 @@ export class Stage {
     const els = row.el.querySelectorAll('.w');
     row.words = words.map((w, j) => ({ el: els[j], from: w.from, to: w.from + w.text.length }));
     row.length = k === null ? 0 : this.lines[k].text.length;
+    this._paintPart(row);
     this._fit(row);
   }
 

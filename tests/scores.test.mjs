@@ -102,3 +102,19 @@ test('rename merges into an existing singer; delete takes their scores', async (
   assert.equal(s.singers().singers.length, 0);
   assert.deepEqual(s.top('song-aaaaaa', 'medium'), []);
 });
+
+test('a duet: both scores are kept with the partner, and the second singer is remembered apart', async () => {
+  const file = await tmpFile();
+  const s = await new Scores(file).load();
+  await s.add(perf('Ana', 81, { duetWith: 'Bruno' }));
+  const b = await s.add(perf('Bruno', 74, { duetWith: 'ana', second: true }));
+  assert.equal(b.entry.duetWith, 'Ana', 'the stored spelling');
+  assert.deepEqual(b.top.map((p) => [p.singer, p.duetWith]), [['Ana', 'Bruno'], ['Bruno', 'Ana']]);
+  await s.choose('Caio', { second: true });
+  await s.rename('Ana', 'Ana Paula');
+  const again = await new Scores(file).load();
+  assert.equal(again.singers().current, 'Ana Paula');
+  assert.equal(again.singers().second, 'Caio');
+  assert.equal(again.page('Bruno').recent[0].duetWith, 'Ana Paula');
+  assert.equal((await again.add(perf('Ana', 60))).entry.duetWith, undefined, 'singing alone');
+});

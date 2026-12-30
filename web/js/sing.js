@@ -12,6 +12,7 @@ import { LineRecorder, wav16k } from './listen.js';
 import { wordCredit } from './words.js';
 import { NextUp, takeAutoplay } from './party.js';
 import { romanizeLyrics, hasHangul } from './romanize.js';
+import { readMarks, quickSplit, sings, partMelody, partPitchless } from './duet.js';
 import { SingerPicker, boardHtml, boardNews } from './singers.js';
 
 const WORDS_TAIL = 0.6;    // keep recording this long after a line ends (singers run late)
@@ -30,12 +31,10 @@ export class SingView {
     this.idleTimer = 0;
     this.saveTimer = 0;
     this.melody = null;
-    this.notes = [];
-    this.scorer = null;
-    this.lastSongT = null;
-    this.recorder = null;      // mic recording for the word check (Whisper)
+    this.voices = [];          // who is scored: one singer, or two in a duet (see resetScore)
+    this.parts = null;         // a duet: who sings each lyric line
+    this.recorders = [];       // mic recordings for the word check (Whisper), one per mic
     this.wordJobs = new Set();
-    this.wordsSent = new Set();
     this.wordsAvailable = false;
 
     root.innerHTML = `
@@ -43,11 +42,13 @@ export class SingView {
       <div class="stage"></div>
       <canvas class="lane" aria-hidden="true"></canvas>
       <div class="rating-pop" aria-live="polite"></div>
+      <div class="rating-pop two" aria-live="polite"></div>
       <div class="sing-top">
         <button class="btn icon back" title="Back to library (Esc)" aria-label="Back to library">←</button>
         <img class="now-cover" alt="" hidden>
         <div class="now"><b class="now-title"></b><span class="now-artist"></span></div>
         <button class="btn ghost singer-btn" type="button"></button>
+        <button class="btn ghost singer-btn two" type="button" hidden></button>
         <span class="mode-tag"></span>
         <span class="sync-tag" hidden title="Whisper is timing the lyrics to this recording. They will update by themselves.">Syncing lyrics…</span>
         <button class="btn ghost script-btn" hidden></button>
@@ -56,6 +57,7 @@ export class SingView {
       <div class="loading"><div class="loading-box"><p>Loading song…</p><progress max="1" value="0"></progress></div></div>
       <div class="score-card" hidden></div>
       <div class="singer-pick" hidden></div>
+      <div class="singer-pick two" hidden></div>
       <div class="sing-bottom">
         <div class="seekrow">
           <span class="t-cur">0:00</span>
@@ -104,6 +106,13 @@ export class SingView {
             <div class="meter" title="Input level"><i></i></div>
           </div>
           <p class="hint setup-hint"></p>
+          <label class="check"><input type="checkbox" class="opt-duet"> Duet: two mics, two scores</label>
+          <div class="mic-row duet-row">
+            <select class="mic-dev2" aria-label="Second mic"></select>
+            <div class="meter" title="Level of the first mic"><i></i></div>
+            <div class="meter two" title="Level of the second mic"><i></i></div>
+          </div>
+          <p class="hint duet-hint"></p>
           <div class="mic-opts">
             <label class="check"><input type="checkbox" class="opt-scoring"> Score my singing</label>
             <label class="check"><input type="checkbox" class="opt-lane"> Show the pitch lane</label>
@@ -182,6 +191,13 @@ export class SingView {
       const el = $(sel);
       el.onchange = () => { this.mic.set(key, el.type === 'checkbox' ? el.checked : Number(el.value)); after?.(); this.paintMicPanel(); };
     };
+    $('.opt-duet').onchange = (e) => this.setDuet(e.target.checked);
+    $('.mic-dev2').onchange = (e) => this.setDuet(true, e.target.value);
+    this.mic.onDuetOff = (note) => {
+      toast(note);
+      if (this.song) { this.resetScore(); this.paintMicPanel(); }
+    };
+    navigator.mediaDevices?.addEventListener?.('devicechange', () => { if (this.song && !$('.mic-panel').hidden) this.fillDevices().then(() => this.paintMicPanel()); });
     bind('.opt-scoring', 'scoring', () => this.resetScore());
     bind('.opt-lane', 'lane');
     bind('.opt-words', 'words');
@@ -205,7 +221,8 @@ export class SingView {
       if (this.stemsReady && !engine.playing && !this.swapping) this.useStems();
     });
     this.nextUp = new NextUp(root);
-    this.picker = new SingerPicker(root);
+    this.picker = new SingerPicker(root, { onChange: () => this.paintNames() });
+    this.partner = new SingerPicker(root, { second: true, onChange: () => this.paintNames() });
     engine.addEventListener('ended', () => {
       const scoring = this.scoringActive;
       this.root.classList.add('ended');
@@ -224,14 +241,14 @@ export class SingView {
     this.root.classList.remove('ended');
     this.hideScoreCard();
     this.picker.close();
+    this.partner.close();
     this.nextUp.cancel();
     this.$('.loading').classList.add('on');
     document.addEventListener('keydown', this.onKey);
     document.addEventListener('pointermove', this.onMove);
     window.addEventListener('resize', this.onResize);
     this.melody = null;
-    this.notes = [];
-    this.scorer = null;
+    this.voices = [];
     try {
       this.song = await api.song(id);
     } catch (e) {
@@ -276,8 +293,10 @@ export class SingView {
     this.sizeLane();
     this.paintPlay();
     this.loop();
-    if (this.mic.settings.enabled) this.toggleMic(this.mic.settings.deviceId, true);
+    if (this.mic.settings.enabled) await this.toggleMic(this.mic.settings.deviceId, true);
+    if (this.song?.id !== id) return;
     const auto = takeAutoplay(id);
+    await this.partner.load();
     if (auto) {
       // Started from the party queue: the guest who asked for it sings, and it plays by itself.
       if (auto.singer) await this.picker.choose(auto.singer);
@@ -287,7 +306,8 @@ export class SingView {
       await this.picker.load();
       // Scoring: who's singing? Picking someone starts the song.
       if (this.mic.settings.enabled && this.mic.settings.scoring && !this.engine.playing) {
-        this.picker.open({ then: () => { if (!this.engine.playing && this.song?.id === id) this.engine.play().catch(() => {}); } });
+        const play = () => { if (!this.engine.playing && this.song?.id === id) this.engine.play().catch(() => {}); };
+        this.picker.open({ then: () => { if (this.parts) this.partner.open({ then: play }); else play(); } });
       }
     }
     this.paintMicPanel();
@@ -385,7 +405,8 @@ export class SingView {
     cancelAnimationFrame(this.raf);
     this.nextUp.cancel();
     this.picker.close();
-    this.recorder?.stop();
+    this.partner.close();
+    for (const r of this.recorders) r?.stop();
     this.wordJobs.clear();
     this.wordsWarm = false;
     clearTimeout(this.syncTimer);
@@ -525,68 +546,119 @@ export class SingView {
     return !!(this.mic.on && this.mic.settings.scoring && this.melody && this.scorer);
   }
 
+  /** The first voice with something to sing; its level and kind of scoring hold for both. */
+  get scorer() { return this.voices.find((v) => v.scorer)?.scorer ?? null; }
+  get notes() { return this.voices.flatMap((v) => v.notes); }
+
+  // ------------------------------------------------------------ duets
+
+  /** Who sings which line, when two mics are on: the song's marks, or a quick split. */
+  paintParts() {
+    const lines = this.parsed?.synced ? this.parsed.lines : null;
+    // The saved marks also cover lines without a time, which are not sung here.
+    const all = parseLrc(this.song?.lyrics, { keepUnsynced: true }).lines;
+    const marks = lines && readMarks(this.song.duet, all) ? this.song.duet.slice(0, lines.filter((l) => l.text).length) : null;
+    this.parts = this.mic.duet && lines?.some((l) => l.text) ? readMarks(marks, lines) ?? quickSplit(lines) : null;
+    this.marked = !!marks;
+    this.root.classList.toggle('duet', !!this.parts);
+    this.partner.chip.hidden = !this.parts;
+    this.paintNames();
+  }
+
+  /** The two singers' names; two different people, even if nobody was picked. */
+  get names() {
+    const a = this.picker.singer, b = this.partner.singer;
+    return [a, a === b ? 'Guest 2' : b];
+  }
+
+  paintNames() {
+    if (!this.partner) return; // still being built
+    this.stage.setParts(this.parts, this.names);
+    this.voices.forEach((v) => { v.name = this.names[v.k]; });
+  }
+
+  async setDuet(on, second) {
+    try {
+      await this.mic.setDuet(on, second);
+      await this.fillDevices();
+    } catch (e) { toast(`Microphone: ${e.message}`, 'error'); }
+    this.resetScore();
+    this.paintMicPanel();
+    this.sizeLane();
+  }
+
   /**
    * Build the reference for this session: the melody limited to where lyrics are sung (in audio
-   * time, so it follows the lyric offset), the lane's note bars, and a fresh scorer.
+   * time, so it follows the lyric offset), the lane's note bars, and a fresh scorer. In a duet each
+   * singer gets their own, from their own lines and the shared ones.
    */
   resetScore() {
-    this.lastSongT = null;
-    this.wordsSent = new Set();
-    this.scorer = null;
-    this.notes = [];
+    this.voices = [];
     this.laneLines = [];
+    this.paintParts();
     if (!this.melody) return;
     const off = this.song.offset || 0;
-    const lines = this.parsed.synced
-      ? this.parsed.lines.map((l, i) => (l.text ? { start: l.time - off, end: lineEnd(this.parsed.lines, i) - off, text: l.text, show: this.shown?.lines[i]?.text ?? l.text, index: i } : null))
-      : [];
-    this.lineIndex = [];
-    const kept = [];
-    lines.forEach((l, i) => { if (l) { kept.push(l); this.lineIndex.push(i); } });
-    if (this.melody.pitchless) {
-      this.laneLines = kept;
-      this.laneCenter = 57; // no melody to centre on: your voice is folded around A3
-      if (!kept.length) return;
-      const hop = 0.02;
-      this.scorer = new Scorer(pitchlessRef(kept, this.engine.duration, hop), hop, kept, { level: this.mic.settings.level, pitch: false });
-      return;
+    if (this.parsed.synced) {
+      this.parsed.lines.forEach((l, i) => {
+        if (l.text) this.laneLines.push({ start: l.time - off, end: lineEnd(this.parsed.lines, i) - off, text: l.text, show: this.shown?.lines[i]?.text ?? l.text, index: i, part: this.parts?.[i] });
+      });
     }
-    const ref = gateMelody(this.melody.f0, this.melody.hop, kept);
-    this.notes = notesFromMelody(ref, this.melody.hop);
-    this.laneLines = kept;
-    const voiced = this.notes.map((n) => n.note).sort((a, b) => a - b);
-    this.laneCenter = voiced.length ? voiced[voiced.length >> 1] : 60;
-    if (!this.notes.length) return;
-    this.scorer = new Scorer(ref, this.melody.hop, kept, { level: this.mic.settings.level });
+    this.voices = (this.parts ? [0, 1] : [0]).map((k) => this.makeVoice(k));
+    if (!this.parts) this.recorders[1]?.stop();
+    this.armWords();
+  }
+
+  makeVoice(k) {
+    const duet = !!this.parts, all = this.laneLines, m = this.melody;
+    const lines = duet ? all.filter((l) => sings(l.part, k)) : all;
+    const v = { k, name: this.names[k], lines, notes: [], scorer: null, center: 57, lastT: null, sent: new Set(), heard: false };
+    const opts = { level: this.mic.settings.level };
+    if (m.pitchless) { // no melody to centre on: the voice is folded around A3
+      const hop = 0.02;
+      const ref = duet ? partPitchless(all, this.engine.duration, hop, k) : pitchlessRef(lines, this.engine.duration, hop);
+      if (lines.length) v.scorer = new Scorer(ref, hop, lines, { ...opts, pitch: false });
+      return v;
+    }
+    const ref = duet ? partMelody(m.f0, m.hop, all, k) : gateMelody(m.f0, m.hop, lines);
+    v.notes = notesFromMelody(ref, m.hop);
+    const voiced = v.notes.map((n) => n.note).sort((a, b) => a - b);
+    v.center = voiced.length ? voiced[voiced.length >> 1] : 60;
+    if (v.notes.length) v.scorer = new Scorer(ref, m.hop, lines, opts);
+    return v;
   }
 
   tickScore(t) {
-    const active = this.scoringActive && this.scorer && this.engine.playing;
+    const active = this.scoringActive && this.engine.playing;
     const panelOpen = !this.$('.mic-panel').hidden;
     if (!active) {
-      this.lastSongT = null;
-      if (panelOpen && this.mic.on) { this.mic.readPitch(); this.paintMeter(); }
+      for (const v of this.voices) v.lastT = null;
+      if (panelOpen && this.mic.on) { this.mic.read(); this.paintMeter(); }
       return;
     }
-    const midi = this.mic.readPitch();
+    const sung = this.mic.read(); // may find the second mic gone, and start over with one voice
     if (panelOpen) this.paintMeter();
-    const songT = t - this.mic.scoreDelay;
-    this.scorer.push(songT, midi);
-    this.checkWords(songT);
-    if (this.lastSongT != null) {
-      for (const ev of this.scorer.advance(this.lastSongT, songT)) this.popRating(ev);
+    for (const v of this.voices) {
+      if (!v.scorer) continue;
+      const songT = t - this.mic.scoreDelay(v.k);
+      if (sung[v.k] != null) v.heard = true;
+      v.scorer.push(songT, sung[v.k] ?? null);
+      this.checkWords(v, songT);
+      if (v.lastT != null) {
+        for (const ev of v.scorer.advance(v.lastT, songT)) this.popRating(ev, v.k);
+      }
+      v.lastT = songT; // the score itself stays secret until the end
     }
-    this.lastSongT = songT; // the score itself stays secret until the end
   }
 
-  popRating(ev) {
-    const el = this.$('.rating-pop');
-    el.className = `rating-pop show r-${ev.rating.toLowerCase()}`;
+  popRating(ev, k = 0) {
+    const el = this.root.querySelectorAll('.rating-pop')[k];
+    const base = `rating-pop${k ? ' two' : ''}`;
+    el.className = `${base} show r-${ev.rating.toLowerCase()}`;
     el.innerHTML = `${esc(ev.rating)}${ev.streak >= 3 ? `<small>×${ev.streak}</small>` : ''}`;
     void el.offsetWidth; // restart the animation
     el.classList.add('anim');
-    clearTimeout(this.popTimer);
-    this.popTimer = setTimeout(() => { el.className = 'rating-pop'; }, 1400);
+    clearTimeout(el.timer);
+    el.timer = setTimeout(() => { el.className = base; }, 1400);
   }
 
   // ------------------------------------------------------------ word check (Whisper)
@@ -594,29 +666,32 @@ export class SingView {
   /** Record the mic for the word check when it is wanted and possible. */
   armWords() {
     const on = this.wordsAvailable && this.mic.settings.words !== false && this.mic.on && this.scoringActive;
-    if (!on) { this.recorder?.stop(); return; }
+    if (!on) { for (const r of this.recorders) r?.stop(); return; }
     if (!this.wordsWarm) { this.wordsWarm = true; api.warmWords().catch(() => {}); }
     const ctx = this.engine.ctx;
-    this.recorder ??= new LineRecorder(ctx, this.mic.tap,
-      (ctxT) => (this.engine.playing ? this.engine.currentTime - (ctx.currentTime - ctxT) - this.mic.inputDelay : null));
-    this.recorder.start().catch((e) => { console.warn('Word check unavailable:', e); this.wordsAvailable = false; });
+    for (const { k } of this.voices) {
+      this.recorders[k] ??= new LineRecorder(ctx, this.mic.ears[k].tap,
+        (ctxT) => (this.engine.playing ? this.engine.currentTime - (ctx.currentTime - ctxT) - this.mic.inputDelay(k) : null));
+      this.recorders[k].start().catch((e) => { console.warn('Word check unavailable:', e); this.wordsAvailable = false; });
+    }
   }
 
-  /** Send each line that has just been sung to Whisper, and score its words. */
-  checkWords(songT) {
-    if (!this.recorder?.node || !this.scorer) return;
-    const scorer = this.scorer;
-    this.laneLines.forEach((l, k) => {
-      if (this.wordsSent.has(k) || songT < l.end + WORDS_TAIL) return;
-      this.wordsSent.add(k);
+  /** Send each line this singer has just sung to Whisper, and score its words. */
+  checkWords(v, songT) {
+    const recorder = this.recorders[v.k], scorer = v.scorer;
+    if (!recorder?.node || !scorer) return;
+    v.lines.forEach((l, k) => {
+      if (v.sent.has(k) || songT < l.end + WORDS_TAIL) return;
+      v.sent.add(k);
       if (!scorer.lineHeard(k)) return; // skipped by seeking: not judged
       if (scorer.lineSung(k) < 0.15) { scorer.setWords(k, 0); return; } // nothing sung
-      if (this.wordJobs.size >= WORDS_BACKLOG) return; // Whisper is behind: skip, don't lag
+      if (this.wordJobs.size >= WORDS_BACKLOG * this.voices.length) return; // Whisper is behind: skip, don't lag
       // A little before and after the line, but not into its neighbours (Whisper may follow them).
-      const prev = this.laneLines[k - 1], next = this.laneLines[k + 1];
+      const at = this.laneLines.indexOf(l);
+      const prev = this.laneLines[at - 1], next = this.laneLines[at + 1];
       const a = Math.max(l.start - 0.3, prev ? prev.end - 0.1 : -Infinity);
       const b = Math.min(l.end + WORDS_TAIL, next ? next.start + 0.15 : Infinity, a + 10);
-      const x = this.recorder.slice(a, b);
+      const x = recorder.slice(a, b);
       if (!x) return;
       const job = api.hear(this.song.id, wav16k(x))
         .then((r) => scorer.setWords(k, wordCredit(l.text, r.text).credit))
@@ -627,48 +702,85 @@ export class SingView {
   }
 
   async finishScore() {
-    if (!this.scorer || !this.scoringActive) return;
-    const scorer = this.scorer;
-    scorer.advance(this.lastSongT ?? 0, this.engine.duration + 1);
-    if (this.recorder?.node) {
-      this.checkWords(this.engine.duration + 10); // the last lines
+    if (!this.scoringActive) return;
+    const voices = this.voices;
+    const card = this.$('.score-card');
+    for (const v of voices) v.scorer?.advance(v.lastT ?? 0, this.engine.duration + 1);
+    if (this.recorders.some((r) => r?.node)) {
+      for (const v of voices) this.checkWords(v, this.engine.duration + 10); // the last lines
       if (this.wordJobs.size) {
         // Give Whisper a few seconds for the last lines, behind the opening of the score card.
-        const card = this.$('.score-card');
         card.innerHTML = '<div class="sc-box" data-stage="tease"><p class="sc-tease">And your score is<span class="dots"><i>.</i><i>.</i><i>.</i></span></p></div>';
         card.hidden = false;
         await Promise.race([Promise.allSettled([...this.wordJobs]), new Promise((r) => setTimeout(r, 8000))]);
-        if (this.scorer !== scorer) { card.hidden = true; return; }
+        if (this.voices !== voices) { card.hidden = true; return; }
       }
     }
-    const r = scorer.result();
-    this.lastSongT = null;
-    if (r.frames < 100) { this.$('.score-card').hidden = true; return; } // under ~2 s of melody heard
+    // Only voices with ~2 s of melody played; a duet partner never heard at all isn't judged.
+    const sung = voices.map((v) => ({ ...v, r: v.scorer?.result() })).filter((v) => v.r?.frames >= 100);
+    const heard = sung.length > 1 && sung.some((v) => v.heard) ? sung.filter((v) => v.heard) : sung;
+    for (const v of voices) v.lastT = null;
+    if (!heard.length) { card.hidden = true; return; }
+    const duet = !!this.parts;
     const level = this.mic.settings.level;
-    api.update(this.song.id, { lastScore: { score: r.score, grade: r.grade, level } })
+    const best = heard.reduce((a, b) => (b.r.score > a.r.score ? b : a)).r;
+    api.update(this.song.id, { lastScore: { score: best.score, grade: best.grade, level } })
       .then((u) => { this.song.bestScore = u.bestScore; })
       .catch(() => {});
-    // Save the performance under the singer's name; the answer is the song's top 5.
-    const board = await Promise.race([
-      api.saveScore({ songId: this.song.id, singer: this.picker.singer, level, score: r.score, grade: r.grade, pitch: r.pitch, timing: r.timing, coverage: r.coverage, words: r.words }),
-      new Promise((res) => setTimeout(() => res(null), 4000)),
-    ]).catch((e) => { toast(`Could not save the score: ${e.message}`, 'error'); return null; });
-    if (this.scorer !== scorer) return; // another song or a restart meanwhile
-    const lineText = (res) => {
-      if (!res) return '';
-      const l = (this.shown || this.parsed).lines[this.lineIndex[res.index]];
-      return l ? esc(l.text) : '';
+    // Save each performance under its singer's name; the answer is the song's top 5.
+    const save = async () => {
+      for (const v of heard) {
+        const { r, k } = v;
+        v.board = await api.saveScore({
+          songId: this.song.id, singer: v.name, level, score: r.score, grade: r.grade, pitch: r.pitch, timing: r.timing, coverage: r.coverage, words: r.words,
+          ...(duet ? { duetWith: voices[1 - k].name, second: k === 1 } : {}),
+        });
+      }
     };
+    await Promise.race([save(), new Promise((res) => setTimeout(res, 4000))])
+      .catch((e) => toast(`Could not save the score: ${e.message}`, 'error'));
+    if (this.voices !== voices) return; // another song or a restart meanwhile
+    const board = heard[0].board;
+    const record = heard.some((v) => v.board?.record);
+    const title = `${esc(this.song.title)} · ${this.scorer.level.name}`;
+    const missing = duet ? voices.filter((v) => !heard.some((x) => x.k === v.k)) : [];
+    card.innerHTML = `
+      <canvas class="sc-confetti"></canvas>
+      <div class="sc-box${duet ? ' is-duet' : board ? ' has-board' : ''}${record ? ' is-record' : ''}" data-stage="tease">
+        ${duet ? `<p class="sc-song">${title}</p>
+        <p class="sc-tease">And your scores are<span class="dots"><i>.</i><i>.</i><i>.</i></span></p>
+        <div class="sc-sides">${voices.map((v) => {
+          const x = heard.find((h) => h.k === v.k);
+          return `<div class="sc-left ${v.k ? 'p-b' : 'p-a'}"><h3 class="sc-name">${esc(v.name)}</h3>${x ? this.scoreHtml(x) : ''}</div>`;
+        }).join('')}</div>
+        ${missing.length ? `<p class="hint sc-missing">${missing.map((v) => (!v.scorer ? `${esc(v.name)} has no lines in this song.` : v.heard ? `Too little of ${esc(v.name)}’s part was played to score it.` : `Nothing was heard from ${esc(v.name)}’s mic, so there is no score for it.`)).join(' ')}</p>` : ''}`
+        : `<div class="sc-left">
+        <p class="sc-song">${board ? `<b>${esc(board.entry.singer)}</b> · ` : ''}${title}</p>
+        <p class="sc-tease">And your score is<span class="dots"><i>.</i><i>.</i><i>.</i></span></p>
+        ${this.scoreHtml(heard[0])}
+        </div>
+        ${boardHtml(board)}`}
+        <div class="sc-actions">
+          <button class="btn primary" data-act="again">Sing again</button>
+          <button class="btn" data-act="library">Library</button>
+          <button class="btn ghost" data-act="close">Close</button>
+        </div>
+      </div>`;
+    card.hidden = false;
+    this.skipReveal = revealScore(card, heard.map((v) => v.r), {
+      ctx: this.engine.ctx,
+      newBest: heard.some((v) => (v.board ? v.board.record || v.board.first || v.board.personalBest : true)),
+      record,
+    });
+  }
+
+  /** One singer's number, grade and bars on the score card. */
+  scoreHtml({ r, board, lines }) {
+    const lineText = (res) => esc((this.shown || this.parsed).lines[lines[res.index].index]?.text ?? '');
     const pct = (x) => `${Math.round(x * 100)}%`;
     const bar = (label, x, weight) => `
       <div class="sc-bar" data-raw="${x}" data-value="${pct(x)}"><span>${label} <small>${weight}</small></span><div><i style="width:0"></i></div><b>0%</b></div>`;
-    const card = this.$('.score-card');
-    card.innerHTML = `
-      <canvas class="sc-confetti"></canvas>
-      <div class="sc-box${board ? ' has-board' : ''}${board?.record ? ' is-record' : ''}" data-stage="tease">
-        <div class="sc-left">
-        <p class="sc-song">${board ? `<b>${esc(board.entry.singer)}</b> · ` : ''}${esc(this.song.title)} · ${this.scorer.level.name}</p>
-        <p class="sc-tease">And your score is<span class="dots"><i>.</i><i>.</i><i>.</i></span></p>
+    return `
         <div class="sc-main"><span class="sc-grade g-${r.grade}">${r.grade}</span><span class="sc-score">0</span></div>
         <p class="sc-cheer g-${r.grade}">${CHEERS[r.grade]}</p>
         ${board ? boardNews(board) : ''}
@@ -684,17 +796,7 @@ export class SingView {
         ${r.bestLine ? `<p class="sc-line"><span>Best line</span>${lineText(r.bestLine)}</p>` : ''}
         ${r.worstLine ? `<p class="sc-line"><span>Practise</span>${lineText(r.worstLine)}</p>` : ''}
         ${!['stems', 'karaoke'].includes(this.melody.source) ? '<p class="hint">Approximate score: this song has not been split with Demucs yet.</p>' : ''}
-        </div>
-        </div>
-        ${boardHtml(board)}
-        <div class="sc-actions">
-          <button class="btn primary" data-act="again">Sing again</button>
-          <button class="btn" data-act="library">Library</button>
-          <button class="btn ghost" data-act="close">Close</button>
-        </div>
-      </div>`;
-    card.hidden = false;
-    this.skipReveal = revealScore(card, r, { ctx: this.engine.ctx, newBest: board ? board.record || board.first || board.personalBest : true, record: !!board?.record });
+        </div>`;
   }
 
   hideScoreCard() {
@@ -714,6 +816,7 @@ export class SingView {
     c.height = Math.round(h * dpr);
     this.laneCtx = c.getContext('2d');
     this.laneCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    this.laneCtx.height = h; // to notice when the lane's size changes
   }
 
   drawLane(t) {
@@ -721,22 +824,36 @@ export class SingView {
     const show = this.scoringActive && this.mic.settings.lane && (this.notes.length > 0 || this.scorer?.pitched === false);
     this.lane.hidden = !show;
     this.root.classList.toggle('with-lane', show);
-    if (!show || !this.laneCtx) return;
+    if (!show) return;
+    // A duet has one lane above the other.
+    if (this.laneCtx?.height !== this.lane.clientHeight) this.sizeLane();
     const g = this.laneCtx;
-    const w = this.lane.clientWidth, h = this.lane.clientHeight;
-    g.clearRect(0, 0, w, h);
+    if (!g) return;
+    const w = this.lane.clientWidth, h = this.lane.clientHeight / this.voices.length;
+    g.clearRect(0, 0, w, h * this.voices.length);
+    this.voices.forEach((v, k) => {
+      g.save();
+      g.translate(0, k * h);
+      this.drawVoice(g, v, t, w, h);
+      g.restore();
+    });
+  }
+
+  drawVoice(g, v, t, w, h) {
+    const duet = this.voices.length > 1;
+    if (duet && v.k) { g.fillStyle = 'rgba(255,255,255,0.25)'; g.fillRect(0, -1, w, 2); }
     const span = LANE_PAST + LANE_FUTURE;
     const x0 = t - LANE_PAST;
     const X = (time) => ((time - x0) / span) * w;
     const range = 12; // semitones visible above and below the song's middle note
-    const Y = (note) => h / 2 - ((note - this.laneCenter) / range) * (h / 2 - 8);
+    const Y = (note) => h / 2 - ((note - v.center) / range) * (h / 2 - 8);
     const css = getComputedStyle(document.documentElement);
-    const accent = css.getPropertyValue('--accent').trim() || '#ffd91a';
+    const accent = css.getPropertyValue(duet ? (v.k ? '--part-b-lead' : '--part-a-lead') : '--accent').trim() || '#ffd91a';
 
     // Lyric lines under their notes, so words and bars line up.
     g.font = '800 13px "M PLUS Rounded 1c", system-ui, sans-serif';
     g.textBaseline = 'bottom';
-    for (const l of this.laneLines || []) {
+    for (const l of v.lines) {
       if (l.end < x0 || l.start > x0 + span) continue;
       const xa = X(l.start), xb = X(l.end);
       g.fillStyle = 'rgba(255,255,255,0.07)';
@@ -750,10 +867,10 @@ export class SingView {
       g.restore();
     }
     // Reference notes; their thickness shows how close you must sing on this difficulty.
-    const level = this.scorer?.level ?? LEVELS[this.mic.settings.level] ?? LEVELS.medium;
+    const level = v.scorer?.level ?? LEVELS[this.mic.settings.level] ?? LEVELS.medium;
     const perSemi = (h / 2 - 8) / range;
     const core = Math.max(3, level.full * perSemi), halo = Math.max(core + 1, level.zero * perSemi);
-    for (const n of this.notes) {
+    for (const n of v.notes) {
       if (n.end < x0 || n.start > x0 + span) continue;
       const y = Y(n.note), xa = X(n.start), wd = Math.max(4, X(n.end) - xa);
       g.fillStyle = 'rgba(255,255,255,0.06)';
@@ -762,19 +879,19 @@ export class SingView {
       roundRect(g, xa, y - core, wd, core * 2, Math.min(core, 5));
     }
     // Singer's trail, folded to the octave of the reference
-    const s = this.scorer;
+    const s = v.scorer;
     if (s) {
       const hop = s.hop;
       const a = Math.max(0, Math.floor(x0 / hop));
-      const b = Math.min(s.n - 1, Math.floor((this.lastSongT ?? t) / hop));
+      const b = Math.min(s.n - 1, Math.floor((v.lastT ?? t) / hop));
       for (let i = a; i <= b; i++) {
-        const v = s.sung[i];
-        if (!(v > 0)) continue;
+        const midi = s.sung[i];
+        if (!(midi > 0)) continue;
         const hasRef = s.pitched && s.ref[i] > 0;
-        const target = hasRef ? s.ref[i] : this.laneCenter;
-        let f = v - s.keyShift;
+        const target = hasRef ? s.ref[i] : v.center;
+        let f = midi - s.keyShift;
         f -= 12 * Math.round((f - target) / 12);
-        const good = !s.pitched || (hasRef && pitchCredit(v, s.ref[i], s.keyShift, s.level) >= 0.5);
+        const good = !s.pitched || (hasRef && pitchCredit(midi, s.ref[i], s.keyShift, s.level) >= 0.5);
         g.fillStyle = good ? accent : 'rgba(255,120,120,0.85)';
         g.beginPath();
         g.arc(X(i * hop), Y(f), 3.2, 0, Math.PI * 2);
@@ -784,6 +901,11 @@ export class SingView {
     // Playhead
     g.fillStyle = 'rgba(255,255,255,0.5)';
     g.fillRect(X(t) - 1, 6, 2, h - 12);
+    if (duet) { // whose lane this is
+      g.textBaseline = 'top';
+      g.fillStyle = accent;
+      g.fillText(v.name, 12, 8);
+    }
   }
 
   // ------------------------------------------------------------ loop & controls
@@ -841,6 +963,7 @@ export class SingView {
     const hangul = prefs.get('koreanScript', 'roman') === 'hangul';
     this.shown = korean && !hangul ? romanizeLyrics(this.parsed) : this.parsed;
     this.stage.setLyrics(this.shown, this.songCard());
+    this.paintParts();
     const b = this.$('.script-btn');
     b.hidden = !korean;
     b.textContent = hangul ? 'Romanized' : '한글';
@@ -963,7 +1086,15 @@ export class SingView {
     });
     this.$('.setup-hint').textContent = home
       ? 'Pick the input the home theater\'s mic out is connected to (for example a USB audio interface). You already hear yourself through the amplifier, so the computer only listens.'
+      : this.mic.duet && this.mic.split ? 'Pick the input both mics are plugged into. Echo cancellation is off, or it would mix the two mics: use headphones, or keep the music low.'
       : 'Pick your USB mic. Music from the speakers is filtered out of the mic. With headphones you can also hear yourself with echo.';
+    this.$('.opt-duet').checked = s.duet;
+    this.$('.duet-row').hidden = !s.duet;
+    this.$('.mic-toggle').parentElement.querySelector('.meter').hidden = s.duet;
+    this.$('.duet-hint').textContent = this.mic.duetNote
+      || (!s.duet ? '' : !this.mic.on ? 'Turn the mic on to use both mics.'
+        : !this.parsed?.synced ? 'This song has no timed lyrics, so it is scored for one singer. Time them in Edit lyrics.'
+        : `${this.marked ? 'The lines are shared out as marked in Edit lyrics.' : 'No lines are marked for this song: verses take turns and everyone sings the chorus. Change it in Edit lyrics.'}`);
     this.$('.opt-scoring').checked = s.scoring;
     this.$('.opt-lane').checked = s.lane;
     this.$('.opt-words').checked = s.words !== false;
@@ -993,7 +1124,8 @@ export class SingView {
   }
 
   paintMeter() {
-    this.$('.meter i').style.width = `${Math.round(this.mic.level * 100)}%`;
+    const width = (k) => `${Math.round(this.mic.ears[k].level * 100)}%`;
+    this.root.querySelectorAll('.meter').forEach((m) => { m.firstElementChild.style.width = width(m.classList.contains('two') ? 1 : 0); });
   }
 
   async fillDevices() {
@@ -1002,6 +1134,12 @@ export class SingView {
       const sel = this.$('.mic-dev');
       sel.innerHTML = devs.map((d, i) => `<option value="${esc(d.deviceId)}">${esc(d.label || `Input ${i + 1}`)}</option>`).join('');
       if (this.mic.settings.deviceId) sel.value = this.mic.settings.deviceId;
+      const others = await this.mic.otherDevices();
+      const sel2 = this.$('.mic-dev2');
+      sel2.innerHTML = '<option value="split">Same input: left and right channel</option>'
+        + others.map((d, i) => `<option value="${esc(d.deviceId)}">${esc(d.label || `Input ${i + 2}`)}</option>`).join('');
+      const used = this.mic.duet && !this.mic.split ? this.mic.ears[1].track?.getSettings?.().deviceId : 'split';
+      if (used) sel2.value = used;
     } catch { /* permissions not granted yet */ }
   }
 
@@ -1031,7 +1169,7 @@ export class SingView {
 
   key(e) {
     if (e.target.closest('input[type="text"], input[type="search"], input[type="number"], textarea, select')) return;
-    if (this.picker.isOpen) return; // its own keys (Esc closes it)
+    if (this.picker.isOpen || this.partner.isOpen) return; // its own keys (Esc closes it)
     const k = e.key;
     if (k === ' ' || k === 'k') { e.preventDefault(); this.engine.toggle(); }
     else if (k === 'ArrowLeft') { e.preventDefault(); this.engine.seek(this.engine.currentTime - 5); }
@@ -1044,7 +1182,8 @@ export class SingView {
     else if (k === '}') this.nudgeOffset(-1);
     else if (k === 'n' || k === 'N') this.lineStartsNow();
     else if (k === 'f' || k === 'F') toggleFullscreen();
-    else if (k === 's' || k === 'S') { e.preventDefault(); this.picker.open(); }
+    else if (k === 's') { e.preventDefault(); this.picker.open(); }
+    else if (k === 'S') { e.preventDefault(); (this.parts ? this.partner : this.picker).open(); }
     else if (k === 'Home') { this.engine.seek(0); this.resetScore(); }
     else if (k === 'Escape' && !this.$('.score-card').hidden) this.hideScoreCard();
     else if (k === 'Escape' && !document.fullscreenElement) location.hash = '#/';
