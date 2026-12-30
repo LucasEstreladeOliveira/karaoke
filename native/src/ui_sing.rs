@@ -2,10 +2,11 @@
 
 use crate::app::{KaraokeApp, Nav, SingState};
 use crate::audio::{LoadStatus, Mode};
+use crate::duet::Part;
 use crate::lrc;
 use crate::ui_library::fmt_time;
 use crate::stage::{CENTER, Cover, outlined};
-use egui::{Align, Align2, Color32, Key, Rect, RichText, Sense, pos2, vec2};
+use egui::{Align, Align2, Color32, Key, Pos2, Rect, RichText, Sense, pos2, vec2};
 use std::time::{Duration, Instant};
 
 const COUNTDOWN: f64 = 3.0;
@@ -49,11 +50,9 @@ impl KaraokeApp {
                 let _ = self.lib.update(&s.song.id, |m| m.duration = Some(d.round()));
             }
             if self.settings.mic_enabled && !self.engine.mic_active() {
-                let dev = self.settings.mic_device.clone();
-                if let Err(e) = self.engine.mic_enable(dev.as_deref()) {
-                    self.toast_err(format!("Microphone: {e}"));
-                }
+                self.open_mic();
             }
+            self.reset_score(s); // who sings which line, before the melody is ready
             self.prepare_melody(s);
         }
         self.tick_score(s);
@@ -99,7 +98,7 @@ impl KaraokeApp {
             } else {
                 self.paint_plain(&painter, lane.map_or(rect, |l| rect.with_min_y(l.bottom())), s, pos);
             }
-            self.paint_score_overlays(&painter, rect, s);
+            self.paint_score_overlays(&painter, rect, lane, s);
             // Click on empty stage toggles playback, like a video player.
             let bg = ui.interact(rect, ui.scope_id().with("stage"), Sense::click());
             if bg.clicked() {
@@ -374,7 +373,13 @@ impl KaraokeApp {
 
         // Each row keeps its height whatever it shows, so the line being sung never jumps. The room
         // below is for the controls.
-        let size = (w * 0.064).min(h * 0.11).clamp(30.0, 124.0);
+        let duet = s.parts.as_ref();
+        let size = if duet.is_some() && lane.is_some() {
+            (w * 0.054).min(h * 0.086).clamp(30.0, 100.0) // two pitch lanes leave less room
+        } else {
+            (w * 0.064).min(h * 0.11).clamp(30.0, 124.0)
+        };
+        let gap = if duet.is_some() { 20.0 } else { 0.0 }; // for the names above the lines
         let row_h = size * 1.5;
         let bottom = rect.bottom() - (h * 0.19).max(150.0);
         let (left, right) = (rect.left() + w * 0.05, rect.right() - w * 0.05);
@@ -385,13 +390,19 @@ impl KaraokeApp {
                 let Some(k) = k else { continue };
                 let (x, align) = if row == 0 { (left, Align::LEFT) } else { (right, Align::RIGHT) };
                 let (g, size) = self.lay_fit(p, &lines[k].text, size, right - left, align);
-                let y = bottom - row_h * (1.5 - row as f32) - g.size().y / 2.0;
+                let y = bottom - row_h * (1.5 - row as f32) - gap * (1 - row) as f32 - g.size().y / 2.0;
                 let prog = match idx {
                     Some(i) if k < i => 1.0,
                     Some(i) if k == i => lrc::progress(lines, i, now),
                     _ => 0.0,
                 };
-                self.paint_line(p, pos2(x, y), &g, size, prog, if resting { 0.35 } else { 1.0 });
+                let part = duet.and_then(|d| d[k]);
+                let colors = part.map_or(t.lettering(), |p| t.parts[p.index()]);
+                let dim = if resting { 0.35 } else { 1.0 };
+                self.paint_line(p, pos2(x, y), &g, size, prog, dim, colors);
+                if let Some(part) = part {
+                    self.paint_singer(p, pos2(x, y), row == 1, part, dim);
+                }
             }
         }
 
@@ -406,13 +417,28 @@ impl KaraokeApp {
         if in_break && until <= COUNTDOWN && until > 0.0 {
             for k in 0..3 {
                 if until >= COUNTDOWN - k as f64 {
-                    let c = pos2(left + 22.0 + k as f32 * 40.0, bottom - row_h * 2.0 - 8.0);
+                    let from = if duet.is_some() { 190.0 } else { 22.0 }; // past the singer's name
+                    let c = pos2(left + from + k as f32 * 40.0, bottom - row_h * 2.0 - 8.0 - gap);
                     p.circle_filled(c, 15.0, t.ink);
                     p.circle_filled(c, 12.0, t.sung_edge);
                     p.circle_filled(c, 8.5, t.sung);
                 }
             }
         }
+    }
+
+    /// Who sings a duet line, above it, so it doesn't take colour vision to follow. `at` is the top
+    /// of the line at its aligned edge.
+    fn paint_singer(&self, p: &egui::Painter, at: Pos2, right: bool, part: Part, dim: f32) {
+        let c = self.t.parts[part.index()];
+        let name = if part == Part::Both { "Both".into() } else { self.duet_name(part.index()) };
+        let short: String = if name.chars().count() > 14 { name.chars().take(13).chain(['…']).collect() } else { name };
+        let g = self.lay(p, &short, 15.0, f32::INFINITY, Align::LEFT);
+        let size = g.size() + vec2(22.0, 5.0);
+        let min = pos2(if right { at.x - size.x } else { at.x }, at.y - size.y + 3.0);
+        let pill = Rect::from_min_size(min, size);
+        p.rect(pill, size.y / 2.0, c.sung.gamma_multiply(dim), (2.0, c.edge.gamma_multiply(dim)), egui::StrokeKind::Inside);
+        p.galley_with_override_text_color(pill.min + vec2(11.0, 2.5), g, c.edge.gamma_multiply(dim));
     }
 
     /// The song's title card: cover, title, artist, album and year.

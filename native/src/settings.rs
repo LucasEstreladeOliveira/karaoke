@@ -13,6 +13,11 @@ pub struct Settings {
     pub low_latency: bool,
     pub mic_enabled: bool,
     pub mic_device: Option<String>,
+    /// Listen to two mics and score two singers.
+    pub duet: bool,
+    /// The second mic: another input, or None for the right channel of the first one.
+    pub mic_second: Option<String>,
+    pub duet_names: [String; 2],
     pub mic_volume: f32,
     pub mic_reverb: f32,
     pub fullscreen_when_singing: bool,
@@ -38,6 +43,9 @@ impl Default for Settings {
             low_latency: false,
             mic_enabled: false,
             mic_device: None,
+            duet: false,
+            mic_second: None,
+            duet_names: ["Singer 1".into(), "Singer 2".into()],
             mic_volume: 0.9,
             mic_reverb: 0.25,
             fullscreen_when_singing: false,

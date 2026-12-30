@@ -4,6 +4,7 @@ mod app;
 mod audio;
 mod cd;
 mod dsp;
+mod duet;
 mod library;
 mod lrc;
 mod lyrics_search;

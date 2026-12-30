@@ -21,6 +21,8 @@ pub struct Theme {
     pub sung_edge: Color32,
     /// Outline of the lyrics still to sing.
     pub ink: Color32,
+    /// Lyrics in a duet: the first singer's, the second's, and those for both.
+    pub parts: [Lettering; 3],
     /// The stage behind the lyrics, always dark: top, horizon, floor.
     pub stage: [Color32; 3],
     /// The accent, light enough to read on the stage.
@@ -30,6 +32,16 @@ pub struct Theme {
     /// Behind the controls in the sing view.
     pub bar: Color32,
     pub source: String,
+}
+
+/// Colours of a lyric line.
+#[derive(Clone, Copy, Debug)]
+pub struct Lettering {
+    /// Still to sing.
+    pub ahead: Color32,
+    pub sung: Color32,
+    /// Outline of the sung letters.
+    pub edge: Color32,
 }
 
 const PINK: Color32 = Color32::from_rgb(0xff, 0x24, 0x73);
@@ -66,6 +78,11 @@ impl Default for Theme {
 }
 
 impl Theme {
+    /// Lyrics when one person sings.
+    pub fn lettering(&self) -> Lettering {
+        Lettering { ahead: Color32::WHITE, sung: self.sung, edge: self.sung_edge }
+    }
+
     fn from_base(bg: Color32, text: Color32, accent: Color32, sung: Option<Color32>, source: &str) -> Self {
         let mix = |a: Color32, b: Color32, t: f32| {
             let l = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
@@ -76,9 +93,20 @@ impl Theme {
         let light = luminance(bg) > 128.0;
         let stage = if light { mix(bg, Color32::BLACK, 0.82) } else { bg };
         let ink = mix(stage, Color32::BLACK, 0.7);
+        let sung_edge = if luminance(sung) < 150.0 { Color32::WHITE } else { ink };
+        let duet = |r, g, b, ahead: (u8, u8, u8)| Lettering {
+            ahead: Color32::from_rgb(ahead.0, ahead.1, ahead.2),
+            sung: Color32::from_rgb(r, g, b),
+            edge: Color32::WHITE,
+        };
         Self {
+            parts: [
+                Lettering { ahead: mix(sung, Color32::WHITE, 0.65), sung, edge: sung_edge },
+                duet(0x0a, 0x84, 0xff, (0x9f, 0xd6, 0xff)),
+                duet(0x0b, 0x9e, 0x5b, (0xb4, 0xf2, 0xcd)),
+            ],
             sung,
-            sung_edge: if luminance(sung) < 150.0 { Color32::WHITE } else { ink },
+            sung_edge,
             ink,
             stage: [mix(stage, Color32::BLACK, 0.3), mix(stage, SKY, 0.16), mix(stage, Color32::BLACK, 0.45)],
             stage_accent: if luminance(accent) < 130.0 { mix(accent, Color32::WHITE, 0.55) } else { accent },

@@ -3,7 +3,7 @@
 
 use crate::app::KaraokeApp;
 use crate::library::{Library, Song};
-use crate::theme::Theme;
+use crate::theme::{Lettering, Theme};
 use egui::text::{CCursor, LayoutJob, TextFormat};
 use egui::{Align, Align2, Color32, Mesh, Pos2, Rect, Shape, TextureHandle, pos2, vec2};
 use std::collections::HashMap;
@@ -65,10 +65,10 @@ impl KaraokeApp {
 
     /// A lyric line, filled up to `prog` (0-1) in reading order, also across wrapped rows.
     /// `pos` is the top of the text at its aligned edge. `dim` (0-1) fades the unsung letters.
-    pub fn paint_line(&self, p: &egui::Painter, pos: Pos2, g: &Arc<egui::Galley>, size: f32, prog: f64, dim: f32) {
+    pub fn paint_line(&self, p: &egui::Painter, pos: Pos2, g: &Arc<egui::Galley>, size: f32, prog: f64, dim: f32, c: Lettering) {
         let t = &self.t;
         let edge = size * OUTLINE;
-        outlined(p, pos, g, edge, mix(t.stage[1], Color32::WHITE, dim), t.ink);
+        outlined(p, pos, g, edge, mix(t.stage[1], c.ahead, dim), t.ink);
         if prog <= 0.0 {
             return;
         }
@@ -87,10 +87,10 @@ impl KaraokeApp {
             if a.min.y <= 1.0 && clip == above {
                 // The first row's outline reaches above its box: draw it with the row itself.
                 let top = Rect::from_min_max(area.min, pos2(right, pos.y + a.min.y));
-                outlined(&p.with_clip_rect(top), pos, g, edge, t.sung, t.sung_edge);
+                outlined(&p.with_clip_rect(top), pos, g, edge, c.sung, c.edge);
                 continue;
             }
-            outlined(&p.with_clip_rect(clip.intersect(area)), pos, g, edge, t.sung, t.sung_edge);
+            outlined(&p.with_clip_rect(clip.intersect(area)), pos, g, edge, c.sung, c.edge);
         }
     }
 
@@ -100,7 +100,7 @@ impl KaraokeApp {
         let edge = size * OUTLINE;
         let (rect, r) = ui.allocate_exact_size(g.size() + vec2(edge * 2.0, edge * 2.0), egui::Sense::hover());
         r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, "Karaoke"));
-        self.paint_line(ui.painter(), rect.min + vec2(edge, edge), &g, size, 4.0 / 7.0, 1.0);
+        self.paint_line(ui.painter(), rect.min + vec2(edge, edge), &g, size, 4.0 / 7.0, 1.0, self.t.lettering());
     }
 
     // ------------------------------------------------------------ the stage

@@ -2,6 +2,7 @@
 
 use crate::app::{EditState, KaraokeApp, Nav, SearchState};
 use crate::audio::LoadStatus;
+use crate::duet::{self, Part};
 use crate::lrc;
 use crate::ui_library::fmt_time;
 use egui::{Align, Key, Layout, RichText, Sense, vec2};
@@ -82,7 +83,7 @@ impl KaraokeApp {
                     );
                     if r.changed() {
                         e.dirty = true;
-                        e.lines = lrc::parse(&e.text, true).lines;
+                        read_text(e);
                         e.target = e.target.min(e.lines.len().saturating_sub(1));
                     }
                 });
@@ -127,6 +128,23 @@ impl KaraokeApp {
                     }
                 });
                 ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Duet").strong());
+                    if ui.small_button("Quick split").on_hover_text("Verses take turns, everyone sings the chorus").clicked() {
+                        e.parts = duet::quick_split(&e.lines);
+                        e.dirty = true;
+                    }
+                    if e.parts.iter().any(Option::is_some) && ui.small_button("Clear").clicked() {
+                        e.parts = vec![None; e.lines.len()];
+                        e.dirty = true;
+                    }
+                });
+                ui.label(
+                    RichText::new("Who sings each line: click its mark, or press 1, 2 or 3 (both) for the highlighted line.")
+                        .size(13.0)
+                        .color(t.muted),
+                );
+                ui.add_space(8.0);
 
                 let now = self.engine.position();
                 let playing_idx = e
@@ -138,6 +156,7 @@ impl KaraokeApp {
                     .last();
                 let mut clicked: Option<usize> = None;
                 let mut nudge: Option<(usize, f64)> = None;
+                let mut mark: Option<usize> = None;
                 egui::Frame::new().fill(t.panel).corner_radius(10).stroke((1.0, t.line)).show(ui, |ui| {
                     egui::ScrollArea::vertical().id_salt("ed-lines").auto_shrink([false, false]).show(ui, |ui| {
                         if e.lines.is_empty() {
@@ -176,29 +195,52 @@ impl KaraokeApp {
                                     } else {
                                         ui.label(RichText::new(&l.text).color(tc));
                                     }
-                                    if l.time.is_some() {
-                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if l.time.is_some() {
                                             if ui.small_button("+").on_hover_text("Later by 0.1 s").clicked() {
                                                 nudge = Some((i, 0.1));
                                             }
                                             if ui.small_button("−").on_hover_text("Earlier by 0.1 s").clicked() {
                                                 nudge = Some((i, -0.1));
                                             }
-                                        });
-                                    }
+                                        }
+                                        if l.text.is_empty() {
+                                            return;
+                                        }
+                                        let part = e.parts.get(i).copied().flatten();
+                                        let (text, tip) = match part {
+                                            None => ("·", "not marked"),
+                                            Some(Part::A) => ("1", "singer 1"),
+                                            Some(Part::B) => ("2", "singer 2"),
+                                            Some(Part::Both) => ("1+2", "both singers"),
+                                        };
+                                        let (fg, bg) = part.map_or((t.muted, egui::Color32::TRANSPARENT), |p| (egui::Color32::WHITE, t.parts[p.index()].sung));
+                                        let b = egui::Button::new(RichText::new(text).size(13.0).strong().color(fg)).fill(bg).stroke((1.0, if part.is_some() { bg } else { t.muted.gamma_multiply(0.6) })).corner_radius(10).min_size(vec2(44.0, 20.0));
+                                        if ui.add(b).on_hover_text(format!("Duet: {tip}. Click to change")).clicked() {
+                                            mark = Some(i);
+                                        }
+                                    });
                                 });
                             });
                             if is_target && e.scroll_to_target {
                                 resp.response.scroll_to_me(Some(Align::Center));
                                 e.scroll_to_target = false;
                             }
-                            if nudge.is_none() && resp.response.interact(Sense::click()).clicked() {
+                            if nudge.is_none() && mark.is_none() && resp.response.interact(Sense::click()).clicked() {
                                 clicked = Some(i);
                             }
                         }
                     });
                 });
-                if let Some((i, d)) = nudge {
+                if let Some(i) = mark {
+                    e.parts[i] = match e.parts[i] {
+                        None => Some(Part::A),
+                        Some(Part::A) => Some(Part::B),
+                        Some(Part::B) => Some(Part::Both),
+                        Some(Part::Both) => None,
+                    };
+                    e.dirty = true;
+                } else if let Some((i, d)) = nudge {
                     if let Some(tm) = e.lines[i].time.as_mut() {
                         *tm = (*tm + d).max(0.0);
                         let back = *tm;
@@ -237,6 +279,12 @@ impl KaraokeApp {
             self.engine.seek(self.engine.position() - 5.0);
         } else if pressed(Key::ArrowRight) {
             self.engine.seek(self.engine.position() + 5.0);
+        } else if pressed(Key::Num1) {
+            mark_target(e, Part::A);
+        } else if pressed(Key::Num2) {
+            mark_target(e, Part::B);
+        } else if pressed(Key::Num3) {
+            mark_target(e, Part::Both);
         } else if pressed(Key::Escape) {
             self.nav = Some(Nav::Library);
         }
@@ -375,7 +423,7 @@ impl KaraokeApp {
         }
         if let Some(text) = chosen {
             e.text = text;
-            e.lines = lrc::parse(&e.text, true).lines;
+            read_text(e);
             e.target = e.lines.iter().position(|l| l.time.is_none()).unwrap_or(0);
             e.dirty = true;
             e.scroll_to_target = true;
@@ -389,8 +437,28 @@ impl KaraokeApp {
     }
 }
 
+/// Read the lines from the text box; duet marks stay with their lines.
+fn read_text(e: &mut EditState) {
+    let lines = lrc::parse(&e.text, true).lines;
+    e.parts = duet::move_marks(&e.parts, &e.lines, &lines);
+    e.lines = lines;
+}
+
 /// Rewrite the text box from the timed line list.
 fn sync_text(e: &mut EditState) {
     e.text = lrc::to_lrc(&e.lines);
     e.dirty = true;
+}
+
+/// Mark who sings the highlighted line, and move on to the next one.
+fn mark_target(e: &mut EditState, part: Part) {
+    if e.lines.get(e.target).is_none_or(|l| l.text.is_empty()) {
+        return;
+    }
+    e.parts[e.target] = Some(part);
+    e.dirty = true;
+    if let Some(k) = (e.target + 1..e.lines.len()).find(|&k| !e.lines[k].text.is_empty()) {
+        e.target = k;
+        e.scroll_to_target = true;
+    }
 }

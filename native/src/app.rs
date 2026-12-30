@@ -38,13 +38,17 @@ pub struct SingState {
     pub melody: Option<crate::pitch::Melody>,
     pub melody_rx: Option<Receiver<Result<crate::pitch::Melody, String>>>,
     pub melody_note: String,
-    pub notes: Vec<crate::pitch::Note>,
-    pub lane_center: f32,
-    pub scorer: Option<crate::score::Scorer>,
-    pub last_song_t: Option<f64>,
-    pub mic_buf: Vec<f32>,
-    pub level: f32,
-    pub pop: Option<(&'static str, u32, Instant)>,
+    /// Who is scored: one singer, or two in a duet.
+    pub voices: Vec<crate::ui_score::Voice>,
+    /// What each mic hears.
+    pub ears: [crate::ui_score::Ear; 2],
+    /// A duet: who sings each lyric line.
+    pub parts: Option<crate::duet::Marks>,
+    /// The song's own marks are used, not a quick split.
+    pub marked: bool,
+    /// Readings in a row with the same sound on both channels.
+    pub same_mic: u32,
+    pub pops: [Option<(&'static str, u32, Instant)>; 2],
     pub card: Option<crate::ui_score::Card>,
 }
 
@@ -54,6 +58,8 @@ pub struct EditState {
     pub artist: String,
     pub text: String,
     pub lines: Vec<Line>,
+    /// Duet: who sings each line.
+    pub parts: crate::duet::Marks,
     pub target: usize,
     pub dirty: bool,
     pub ready: bool,
@@ -102,6 +108,8 @@ pub struct KaraokeApp {
     pub show_settings: bool,
     pub outputs: Vec<DeviceInfo>,
     pub inputs: Vec<DeviceInfo>,
+    /// Why duets are off, when they were asked for.
+    pub duet_note: Option<String>,
     pub lyric_family: FontFamily,
     pub start_fullscreen: bool,
     pub cd: Option<CdWindow>,
@@ -146,6 +154,7 @@ impl KaraokeApp {
             show_settings: false,
             outputs: Vec::new(),
             inputs: Vec::new(),
+            duet_note: None,
             lyric_family,
             start_fullscreen,
             cd: None,
@@ -301,13 +310,12 @@ impl KaraokeApp {
                         melody: None,
                         melody_rx: None,
                         melody_note: String::new(),
-                        notes: Vec::new(),
-                        lane_center: 60.0,
-                        scorer: None,
-                        last_song_t: None,
-                        mic_buf: Vec::new(),
-                        level: 0.0,
-                        pop: None,
+                        voices: Vec::new(),
+                        ears: Default::default(),
+                        parts: None,
+                        marked: false,
+                        same_mic: 0,
+                        pops: [None; 2],
                         card: None,
                     })
                 }
@@ -320,6 +328,8 @@ impl KaraokeApp {
                 Ok(song) => {
                     let text = self.lib.lyrics(&id);
                     let lines = crate::lrc::parse(&text, true).lines;
+                    let saved = song.extra.get("duet").and_then(|v| v.as_str());
+                    let parts = saved.and_then(|s| crate::duet::read_marks(s, &lines)).unwrap_or_else(|| vec![None; lines.len()]);
                     let target = lines.iter().position(|l| l.time.is_none()).unwrap_or(0);
                     self.engine.load(self.lib.original_path(&song), self.lib.stem_paths(&song), song.is_karaoke());
                     let search = text.trim().is_empty().then(|| SearchState {
@@ -338,6 +348,7 @@ impl KaraokeApp {
                         song,
                         text,
                         lines,
+                        parts,
                         target,
                         dirty: false,
                         ready: false,
@@ -357,12 +368,17 @@ impl KaraokeApp {
 
     pub fn save_edit(&mut self, e: &EditState) -> bool {
         let (title, artist) = (e.title.trim().to_string(), e.artist.trim().to_string());
+        let duet = crate::duet::write_marks(&e.parts, &e.lines);
         let r = self.lib.save_lyrics(&e.song.id, &e.text).and_then(|_| {
             self.lib.update(&e.song.id, |s| {
                 if !title.is_empty() {
                     s.title = title;
                 }
                 s.artist = artist;
+                match duet {
+                    Some(d) => s.extra.insert("duet".into(), d.into()),
+                    None => s.extra.remove("duet"),
+                };
             })
         });
         match r {

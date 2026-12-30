@@ -146,13 +146,16 @@ struct Shared {
     vocal: AtomicU32,   // f32 bits
     music: AtomicU32,
     latency_us: AtomicU64,
-    mic: Mutex<VecDeque<f32>>,
+    /// Mic samples to play through the speakers, one queue per input.
+    mic: [Mutex<VecDeque<f32>>; 2],
     mic_on: AtomicBool,
     /// Play the mic through the speakers (off when the home theater already does it).
     mic_monitor: AtomicBool,
-    /// Mono mic samples for pitch analysis, drained by the UI thread.
-    analysis: Mutex<VecDeque<f32>>,
-    input_latency_us: AtomicU64,
+    /// Mono mic samples for pitch analysis, one queue per singer, drained by the UI thread.
+    analysis: [Mutex<VecDeque<f32>>; 2],
+    input_latency_us: [AtomicU64; 2],
+    /// The input was unplugged.
+    input_lost: [AtomicBool; 2],
     mic_volume: AtomicU32,
     mic_reverb: AtomicU32,
     load_progress: AtomicU32,
@@ -172,10 +175,29 @@ pub struct DeviceInfo {
     pub name: String,
 }
 
+/// Which singer an input stream carries.
+#[derive(Clone, Copy, PartialEq)]
+enum Route {
+    /// All its channels are singer k's mic.
+    One(usize),
+    /// Two mics on one input: left is the first singer, right the second.
+    Split,
+}
+
+/// Where the second mic of a duet is.
+pub enum Second<'a> {
+    /// The right channel of the first input.
+    RightChannel,
+    Device(&'a str),
+}
+
 pub struct Engine {
     shared: Arc<Shared>,
     output: Option<Stream>,
-    input: Option<Stream>,
+    inputs: Vec<Stream>,
+    route: Route,
+    /// Dropped when the inputs close, which ends the thread watching the second mic.
+    watching: Option<Arc<()>>,
     pub rate: u32,
     pub output_name: String,
     pub output_error: Option<String>,
@@ -194,11 +216,12 @@ impl Engine {
             vocal: AtomicU32::new(0.03f32.to_bits()),
             music: AtomicU32::new(1.0f32.to_bits()),
             latency_us: AtomicU64::new(0),
-            mic: Mutex::new(VecDeque::with_capacity(48_000)),
+            mic: Default::default(),
             mic_on: AtomicBool::new(false),
             mic_monitor: AtomicBool::new(false),
-            analysis: Mutex::new(VecDeque::with_capacity(48_000)),
-            input_latency_us: AtomicU64::new(10_000),
+            analysis: Default::default(),
+            input_latency_us: [AtomicU64::new(10_000), AtomicU64::new(10_000)],
+            input_lost: Default::default(),
             mic_volume: AtomicU32::new(0.9f32.to_bits()),
             mic_reverb: AtomicU32::new(0.25f32.to_bits()),
             load_progress: AtomicU32::new(0),
@@ -208,7 +231,9 @@ impl Engine {
         let mut e = Self {
             shared,
             output: None,
-            input: None,
+            inputs: Vec::new(),
+            route: Route::One(0),
+            watching: None,
             rate: 48_000,
             output_name: String::new(),
             output_error: None,
@@ -452,20 +477,85 @@ impl Engine {
 
     // ------------------------------------------------------------ microphone
 
-    pub fn mic_enable(&mut self, device_id: Option<&str>) -> Result<String, String> {
+    /// Open the mic, or the two mics of a duet. If there is no second mic it opens the first one
+    /// alone, and the answer says why.
+    pub fn mic_enable(&mut self, device_id: Option<&str>, duet: Option<Second>) -> Result<Option<String>, String> {
         self.mic_disable();
         let host = Self::host();
-        let device = device_id
+        let first = device_id
             .and_then(|id| id.parse().ok())
             .and_then(|id| host.device_by_id(&id))
             .or_else(|| host.default_input_device())
             .ok_or("No microphone input found")?;
+        let mut note = None;
+        let mut inputs = Vec::new();
+        let mut route = Route::One(0);
+        match duet {
+            None => {}
+            Some(Second::RightChannel) => match self.open_input(&first, Route::Split) {
+                Ok(s) => {
+                    inputs.push(s);
+                    route = Route::Split;
+                }
+                Err(_) => note = Some("Duet is off: this input has only one channel. Choose the second mic's input.".to_string()),
+            },
+            Some(Second::Device(id)) => {
+                let same = first.id().is_ok_and(|x| x.to_string() == id);
+                match id.parse().ok().and_then(|id| host.device_by_id(&id)).filter(|_| !same) {
+                    None => note = Some("Duet is off: the second mic isn't plugged in.".to_string()),
+                    Some(d) => match self.open_input(&d, Route::One(1)) {
+                        Ok(s) => {
+                            inputs.push(s);
+                            self.watch_second(id.to_string());
+                        }
+                        Err(e) => note = Some(format!("Duet is off: {e}")),
+                    },
+                }
+            }
+        }
+        if route != Route::Split {
+            inputs.insert(0, self.open_input(&first, Route::One(0))?);
+        }
+        self.route = route;
+        self.inputs = inputs;
+        self.shared.mic_on.store(true, Relaxed);
+        Ok(note)
+    }
+
+    /// Notice when the second mic is unplugged. PipeWire and PulseAudio don't always report it: they
+    /// may move the stream to another mic, which would then sing for both.
+    fn watch_second(&mut self, id: String) {
+        let alive = Arc::new(());
+        let watch = Arc::downgrade(&alive);
+        self.watching = Some(alive);
+        let shared = self.shared.clone();
+        std::thread::spawn(move || {
+            let mut missing = 0;
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(1));
+                if watch.strong_count() == 0 {
+                    return;
+                }
+                // An empty list says nothing about the mic: the sound system may be busy.
+                let ids: Vec<String> = Self::input_devices().into_iter().map(|d| d.id).collect();
+                missing = if ids.is_empty() || ids.contains(&id) { 0 } else { missing + 1 };
+                // Twice in a row, in case the list was read while it changed.
+                if missing >= 2 && watch.strong_count() > 0 {
+                    shared.input_lost[1].store(true, Relaxed);
+                    return;
+                }
+            }
+        });
+    }
+
+    fn open_input(&self, device: &cpal::Device, route: Route) -> Result<Stream, String> {
         let name = device.to_string();
+        let least = if route == Route::Split { 2 } else { 1 };
         let configs: Vec<_> = device.supported_input_configs().map_err(|e| e.to_string())?.collect();
         // The mic must run at the output rate; there is no resampler on this path.
         let range = configs
             .iter()
-            .filter(|c| c.min_sample_rate() <= self.rate && c.max_sample_rate() >= self.rate)
+            .filter(|c| c.min_sample_rate() <= self.rate && c.max_sample_rate() >= self.rate && c.channels() >= least)
             .min_by_key(|c| (c.sample_format() != SampleFormat::F32, c.channels()))
             .ok_or_else(|| format!("{name} cannot run at {} Hz like the output", self.rate))?;
         let supported = range.with_sample_rate(self.rate);
@@ -474,60 +564,77 @@ impl Engine {
         if let cpal::SupportedBufferSize::Range { min, max } = supported.buffer_size() {
             config.buffer_size = cpal::BufferSize::Fixed(128.clamp(*min, *max));
         }
-        let stream = match format {
-            SampleFormat::F32 => build_input::<f32>(&device, &config, self.shared.clone()),
-            SampleFormat::I16 => build_input::<i16>(&device, &config, self.shared.clone()),
-            SampleFormat::I32 => build_input::<i32>(&device, &config, self.shared.clone()),
+        let build = |config: &StreamConfig| match format {
+            SampleFormat::F32 => build_input::<f32>(device, config, self.shared.clone(), route),
+            SampleFormat::I16 => build_input::<i16>(device, config, self.shared.clone(), route),
+            SampleFormat::I32 => build_input::<i32>(device, config, self.shared.clone(), route),
             other => Err(format!("Unsupported mic sample format {other}")),
-        }
-        .or_else(|_| {
+        };
+        let stream = build(&config).or_else(|_| {
             config.buffer_size = cpal::BufferSize::Default;
-            match format {
-                SampleFormat::F32 => build_input::<f32>(&device, &config, self.shared.clone()),
-                SampleFormat::I16 => build_input::<i16>(&device, &config, self.shared.clone()),
-                SampleFormat::I32 => build_input::<i32>(&device, &config, self.shared.clone()),
-                other => Err(format!("Unsupported mic sample format {other}")),
-            }
+            build(&config)
         })?;
         stream.play().map_err(|e| e.to_string())?;
-        self.input = Some(stream);
-        self.shared.mic_on.store(true, Relaxed);
-        Ok(name)
+        Ok(stream)
     }
 
     pub fn mic_disable(&mut self) {
         self.shared.mic_on.store(false, Relaxed);
-        self.input = None;
-        if let Ok(mut q) = self.shared.mic.lock() {
-            q.clear();
+        self.inputs.clear();
+        self.watching = None;
+        self.route = Route::One(0);
+        for q in self.shared.mic.iter().chain(&self.shared.analysis) {
+            if let Ok(mut q) = q.lock() {
+                q.clear();
+            }
         }
-        if let Ok(mut q) = self.shared.analysis.lock() {
-            q.clear();
+        for lost in &self.shared.input_lost {
+            lost.store(false, Relaxed);
         }
     }
+
+    /// Two mics are being listened to.
+    pub fn duet(&self) -> bool {
+        self.route == Route::Split || self.inputs.len() == 2
+    }
+    /// …both on one input, left and right.
+    pub fn duet_split(&self) -> bool {
+        self.route == Route::Split
+    }
+    /// The second mic was unplugged.
+    pub fn second_mic_lost(&self) -> bool {
+        self.inputs.len() == 2 && self.shared.input_lost[1].load(Relaxed)
+    }
+
     pub fn set_mic_monitor(&self, on: bool) {
         self.shared.mic_monitor.store(on, Relaxed);
         if !on {
-            if let Ok(mut q) = self.shared.mic.lock() {
-                q.clear();
+            for q in &self.shared.mic {
+                if let Ok(mut q) = q.lock() {
+                    q.clear();
+                }
             }
         }
     }
 
-    /// Move new mic samples (mono, at `self.rate`) into `out`.
-    pub fn drain_mic(&self, out: &mut Vec<f32>) {
-        if let Ok(mut q) = self.shared.analysis.lock() {
-            out.extend(q.drain(..));
+    /// Move the new mic samples (mono, at `self.rate`) of each singer into `out`. Both queues are
+    /// held at once, so two channels of one input stay in step.
+    pub fn drain_mics(&self, out: [&mut Vec<f32>; 2]) {
+        let [a, b] = &self.shared.analysis;
+        if let (Ok(mut a), Ok(mut b)) = (a.lock(), b.lock()) {
+            out[0].extend(a.drain(..));
+            out[1].extend(b.drain(..));
         }
     }
 
-    /// Time from the mic capturing sound to the app receiving it, in seconds.
-    pub fn input_latency(&self) -> f64 {
-        self.shared.input_latency_us.load(Relaxed) as f64 / 1e6
+    /// Time from singer k's mic capturing sound to the app receiving it, in seconds.
+    pub fn input_latency(&self, k: usize) -> f64 {
+        let input = if self.route == Route::Split { 0 } else { k };
+        self.shared.input_latency_us[input].load(Relaxed) as f64 / 1e6
     }
 
     pub fn mic_active(&self) -> bool {
-        self.input.is_some()
+        !self.inputs.is_empty()
     }
     pub fn set_mic_volume(&self, v: f32) {
         set_f(&self.shared.mic_volume, v);
@@ -585,12 +692,18 @@ where
                 mic_buf.clear();
                 let mic_on = shared.mic_on.load(Relaxed) && shared.mic_monitor.load(Relaxed);
                 if mic_on {
-                    if let Ok(mut q) = shared.mic.try_lock() {
+                    for q in &shared.mic {
+                        let Ok(mut q) = q.try_lock() else { continue };
                         while q.len() > max_mic_backlog + frames {
                             q.pop_front();
                         }
                         let n = frames.min(q.len());
-                        mic_buf.extend(q.drain(..n));
+                        if mic_buf.len() < n {
+                            mic_buf.resize(n, 0.0);
+                        }
+                        for (out, v) in mic_buf.iter_mut().zip(q.drain(..n)) {
+                            *out += v;
+                        }
                     }
                 }
                 let mic_vol = if mic_on { f(&shared.mic_volume) } else { 0.0 };
@@ -666,40 +779,55 @@ where
         .map_err(|e| format!("Could not open audio output: {e}"))
 }
 
-fn build_input<T>(device: &cpal::Device, config: &StreamConfig, shared: Arc<Shared>) -> Result<Stream, String>
+fn build_input<T>(device: &cpal::Device, config: &StreamConfig, shared: Arc<Shared>, route: Route) -> Result<Stream, String>
 where
     T: SizedSample,
     f32: FromSample<T>,
 {
     let channels = config.channels as usize;
+    let (input, split) = match route {
+        Route::One(k) => (k, false),
+        Route::Split => (0, true),
+    };
+    let lost = shared.clone();
     device
         .build_input_stream(
             config.clone(),
             move |data: &[T], info: &cpal::InputCallbackInfo| {
                 let ts = info.timestamp();
                 if let Some(d) = ts.callback.checked_duration_since(ts.capture) {
-                    shared.input_latency_us.store(d.as_micros() as u64, Relaxed);
+                    shared.input_latency_us[input].store(d.as_micros() as u64, Relaxed);
                 }
                 let monitor = shared.mic_monitor.load(Relaxed);
-                let mut mq = if monitor { shared.mic.try_lock().ok() } else { None };
-                let mut aq = shared.analysis.try_lock().ok();
+                let mut mq = if monitor { shared.mic[input].try_lock().ok() } else { None };
+                let mut aq = [shared.analysis[input].try_lock().ok(), if split { shared.analysis[1].try_lock().ok() } else { None }];
+                if split && aq.iter().any(Option::is_none) {
+                    aq = [None, None]; // both or neither, or the channels would drift apart
+                }
                 for frame in data.chunks(channels) {
                     // Mix all input channels: a mono mic may arrive on either side.
                     let s: f32 = frame.iter().map(|&x| f32::from_sample_(x)).sum::<f32>();
                     if let Some(q) = mq.as_mut() {
                         q.push_back(s);
                     }
-                    if let Some(q) = aq.as_mut() {
-                        q.push_back(s);
+                    for (k, q) in aq.iter_mut().enumerate() {
+                        if let Some(q) = q {
+                            q.push_back(if split { f32::from_sample_(frame[k]) } else { s });
+                        }
                     }
                 }
-                for q in [mq.as_mut(), aq.as_mut()].into_iter().flatten() {
+                for q in mq.iter_mut().chain(aq.iter_mut().flatten()) {
                     while q.len() > 48_000 {
                         q.pop_front();
                     }
                 }
             },
-            |e| eprintln!("audio input: {e}"),
+            move |e| {
+                eprintln!("audio input: {e}");
+                if matches!(e.kind(), cpal::ErrorKind::DeviceNotAvailable | cpal::ErrorKind::StreamInvalidated) {
+                    lost.input_lost[input].store(true, Relaxed);
+                }
+            },
             None,
         )
         .map_err(|e| format!("Could not open microphone: {e}"))
