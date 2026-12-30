@@ -4,6 +4,7 @@
 //   Timing   20%  phrase starts close to the original = full credit, fading to none later.
 //   How close is "close" depends on the difficulty level (LEVELS).
 //   Coverage 15%  share of the sung part where you were singing at all.
+// Easy is for people who don't sing: Coverage 70% · Pitch 20% · Timing 10%, with wide limits.
 // With Whisper on the server, the words sung are checked line by line too, and the weights become
 //   Pitch 50% · Words 20% · Timing 15% · Coverage 15%.
 // Karaoke tracks have no lead vocal to take a melody from, so they are scored without pitch
@@ -17,6 +18,14 @@ export const WEIGHTS = { pitch: W_PITCH, timing: W_TIMING, coverage: W_COVER, wo
 export const WEIGHTS_WITH_WORDS = { pitch: 0.5, timing: 0.15, coverage: 0.15, words: 0.2 };
 export const WEIGHTS_NO_PITCH = { pitch: 0, timing: 0.35, coverage: 0.65, words: 0 };
 export const WEIGHTS_NO_PITCH_WORDS = { pitch: 0, timing: 0.2, coverage: 0.3, words: 0.5 };
+// Easy: joining in is what counts; the rest is what a perfect score needs on top.
+const EASY = {
+  plain: { pitch: 0.2, timing: 0.1, coverage: 0.7, words: 0 },
+  words: { pitch: 0.15, timing: 0.1, coverage: 0.6, words: 0.15 },
+  noPitch: { pitch: 0, timing: 0.15, coverage: 0.85, words: 0 },
+  noPitchWords: { pitch: 0, timing: 0.1, coverage: 0.7, words: 0.2 },
+};
+const NORMAL = { plain: WEIGHTS, words: WEIGHTS_WITH_WORDS, noPitch: WEIGHTS_NO_PITCH, noPitchWords: WEIGHTS_NO_PITCH_WORDS };
 // A singer is silent for breaths and held-back gaps inside a line: singing this share of a line
 // counts as covering all of it, when the reference is whole lines rather than a melody.
 const LINE_SINGING = 0.7;
@@ -31,17 +40,18 @@ export function pitchlessRef(lines, duration, hop = 0.02) {
   return ref;
 }
 const ONSET_GAP = 8;       // frames of silence before a phrase start (160 ms)
-const ONSET_WINDOW = 20;   // look ±400 ms for the singer's start
+const ONSET_WINDOW = 20;   // look ±400 ms for the singer's start (further if the level forgives more)
 
 export const RATINGS = ['Miss', 'Good', 'Great', 'Perfect'];
 
 // Pitch: full credit within `full` semitones, none beyond `zero`.
 // Timing: full credit for phrase starts within `onFull` seconds, none beyond `onZero`.
+// Singing the share `enough` of the melody counts as singing all of it.
 export const LEVELS = {
-  easy:   { name: 'Easy',   full: 1.0,  zero: 2.0, onFull: 0.25, onZero: 0.6, anyKey: true },
-  medium: { name: 'Medium', full: 0.5,  zero: 1.0, onFull: 0.15, onZero: 0.4, anyKey: false },
-  hard:   { name: 'Hard',   full: 0.3,  zero: 0.7, onFull: 0.1,  onZero: 0.3, anyKey: false },
-  expert: { name: 'Expert', full: 0.15, zero: 0.4, onFull: 0.06, onZero: 0.2, anyKey: false },
+  easy:   { name: 'Easy',   full: 2.0,  zero: 4.0, onFull: 0.4,  onZero: 0.8, enough: 0.8, anyKey: true,  weights: EASY },
+  medium: { name: 'Medium', full: 0.5,  zero: 1.0, onFull: 0.15, onZero: 0.4, enough: 1,   anyKey: false, weights: NORMAL },
+  hard:   { name: 'Hard',   full: 0.3,  zero: 0.7, onFull: 0.1,  onZero: 0.3, enough: 1,   anyKey: false, weights: NORMAL },
+  expert: { name: 'Expert', full: 0.15, zero: 0.4, onFull: 0.06, onZero: 0.2, enough: 1,   anyKey: false, weights: NORMAL },
 };
 
 /** Pitch credit for a sung note vs the reference, after octave folding. */
@@ -73,6 +83,8 @@ export class Scorer {
     this.level = LEVELS[easy ? 'easy' : level] ?? LEVELS.medium;
     this.easy = this.level.anyKey;
     this.n = ref.length;
+    this.window = Math.max(ONSET_WINDOW, Math.round(this.level.onZero / hop)); // frames
+    this.enough = pitch ? this.level.enough : LINE_SINGING;
     this.sung = new Float32Array(this.n);     // 0 = not singing
     this.heard = new Uint8Array(this.n);      // 1 = playback passed this frame
     this.lines = lines.map((l, i) => ({ ...l, i, rated: false }));
@@ -138,16 +150,18 @@ export class Scorer {
     const events = [];
     const now = b;
     for (const o of this.onsets) {
-      if (o.done || now < o.i + ONSET_WINDOW || !this.heard[o.i]) continue;
+      if (o.done || now < o.i + this.window || !this.heard[o.i]) continue;
       o.done = true;
       let best = Infinity;
-      for (let k = -ONSET_WINDOW; k <= ONSET_WINDOW; k++) {
+      for (let k = -this.window; k <= this.window; k++) {
         const j = o.i + k;
         if (j < 0 || j >= this.n || !(this.sung[j] > 0)) continue;
         // first frame of a sung phrase near the reference start
-        if (j > 0 && this.sung[j - 1] > 0 && k > -ONSET_WINDOW) continue;
+        if (j > 0 && this.sung[j - 1] > 0 && k > -this.window) continue;
         best = Math.min(best, Math.abs(k) * this.hop);
       }
+      // Easy: running on from the phrase before is no late start.
+      if (this.easy && this.sung[o.i] > 0) best = 0;
       const { onFull, onZero } = this.level;
       o.credit = best <= onFull ? 1 : best >= onZero ? 0 : (onZero - best) / (onZero - onFull);
     }
@@ -174,7 +188,12 @@ export class Scorer {
       if (this.sung[i] > 0) credit += pitchCredit(this.sung[i], this.ref[i], this.keyShift, this.level);
     }
     if (count < 10) return null; // too little melody in this line to judge
-    const accuracy = this.pitched ? credit / count : Math.min(1, this._sungIn(a, b) / count / LINE_SINGING);
+    const coverage = Math.min(1, this._sungIn(a, b) / count / this.enough);
+    const pitch = Math.min(1, credit / count / this.enough);
+    const w = this.level.weights.plain;
+    const accuracy = !this.pitched ? coverage
+      : this.easy ? (w.coverage * coverage + w.pitch * pitch) / (w.coverage + w.pitch) // rated like the score
+        : pitch;
     const rating = accuracy >= 0.85 ? 3 : accuracy >= 0.65 ? 2 : accuracy >= 0.4 ? 1 : 0;
     return { accuracy, rating };
   }
@@ -194,14 +213,15 @@ export class Scorer {
       if (this.sung[i] > 0) { sung++; credit += pitchCredit(this.sung[i], this.ref[i], this.keyShift, this.level); }
     }
     const done = this.onsets.filter((o) => o.done);
-    const pitch = !this.pitched ? null : frames ? credit / frames : 0;
-    const coverage = !frames ? 0 : this.pitched ? sung / frames : Math.min(1, sung / frames / LINE_SINGING);
+    const pitch = !this.pitched ? null : frames ? Math.min(1, credit / frames / this.enough) : 0;
+    const coverage = frames ? Math.min(1, sung / frames / this.enough) : 0;
     const timing = done.length ? done.reduce((s, o) => s + o.credit, 0) / done.length : coverage;
     // Words only count once enough lines were checked, so a few misheard lines can't swing it.
     const checked = [...this.wordCredits.values()];
     const judged = this.lines.filter((l, k) => this.lineHeard(k)).length;
     const words = checked.length >= Math.max(3, judged * 0.4) ? checked.reduce((s, x) => s + x, 0) / checked.length : null;
-    const w = this.pitched ? (words == null ? WEIGHTS : WEIGHTS_WITH_WORDS) : (words == null ? WEIGHTS_NO_PITCH : WEIGHTS_NO_PITCH_WORDS);
+    const set = this.level.weights;
+    const w = this.pitched ? (words == null ? set.plain : set.words) : (words == null ? set.noPitch : set.noPitchWords);
     const score = Math.round(100 * (w.pitch * (pitch ?? 0) + w.timing * timing + w.coverage * coverage + w.words * (words ?? 0)));
     const lines = [...this.lineResults].sort((x, y) => y.accuracy - x.accuracy);
     return {

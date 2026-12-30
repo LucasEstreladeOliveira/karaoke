@@ -85,10 +85,12 @@ Pick a difficulty in **Mic & score**. The note bars in the pitch lane get thinne
 
 | Level | Spot on within | Phrase starts within | Notes |
 |---|---|---|---|
-| Easy | 1 semitone | 0.25 s | Any key counts: sing the whole song lower or higher |
+| Easy | 2 semitones | 0.4 s | For people who don't sing: any key counts, and most of the score is joining in (below) |
 | Medium | ½ semitone | 0.15 s | |
 | Hard | ⅓ semitone | 0.1 s | |
 | Expert | ⅙ semitone | 0.06 s | Pitch-perfect |
+
+**Easy is about joining in.** Coverage is 70% of the score, Pitch 20% and Timing 10%. Singing 80% of the melody counts as all of it, so breaths cost nothing. Singing every line gets a good grade even when it's out of tune; being near the notes and roughly on time makes it perfect. (With Whisper: Coverage 60%, Pitch 15%, Words 15%, Timing 10%. Without a melody: Coverage 85%, Timing 15%.) Because Coverage only asks if you're singing, use headphones or keep the music low, so that the mic doesn't hear the song and count it as you.
 
 While you sing, each lyric line gets a rating (Perfect, Great, Good, Miss), but the score stays secret until the end. Then comes the reveal: a drumroll, the three parts filling up, the number spinning to a stop, your grade (S ≥ 90, A ≥ 80, B ≥ 65, C ≥ 50, D) and confetti for the best results. Click or press any key to skip it. The best score (and its level) shows in the library. Raise *Delay correction* if your dots in the pitch lane trail the notes.
 

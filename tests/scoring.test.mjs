@@ -186,3 +186,29 @@ test('the words part joins the score once enough lines were checked', async () =
   assert.deepEqual(r.weights, WEIGHTS_WITH_WORDS);
   assert.equal(r.score, Math.round(100 * (0.5 + 0.15 + 0.15 + 0.2 * 0.5)));
 });
+
+test('Easy rewards joining in, not singing well', async () => {
+  const { Scorer } = await import('../web/js/score.js');
+  const ref = new Float32Array(500).fill(60, 50, 150).fill(64, 250, 400);
+  const run = (level, f) => {
+    const s = new Scorer(ref, 0.02, [{ start: 1, end: 3 }, { start: 5, end: 8 }], { level });
+    const events = [];
+    for (let i = 0; i < 500; i++) { s.push(i * 0.02, f(i)); events.push(...s.advance(i * 0.02, (i + 1) * 0.02)); }
+    s.advance(10, 11);
+    return { ...s.result(), events };
+  };
+  // Up to two semitones off, 0.3 s late: an S on Easy, poor on Medium.
+  const sloppy = (i) => (i >= 15 && ref[i - 15] > 0 ? ref[i - 15] + (i % 100 < 50 ? 1.7 : -1.7) : null);
+  assert.equal(run('easy', sloppy).grade, 'S');
+  assert.ok(run('medium', sloppy).score < 30);
+  // Every line sung on one note: still a top grade.
+  const drone = run('easy', (i) => (ref[i] > 0 ? 57 : null));
+  assert.ok(drone.score >= 80, `${drone.score}`);
+  assert.ok(drone.events.every((e) => e.rating !== 'Miss'));
+  // Never pausing between phrases is no late start.
+  assert.equal(run('easy', () => 62).timing, 1);
+  // But one line out of two is half the song, and silence is nothing.
+  const half = run('easy', (i) => (i < 200 && ref[i] > 0 ? ref[i] : null)).score;
+  assert.ok(half >= 40 && half < 65, `${half}`);
+  assert.equal(run('easy', () => null).score, 0);
+});

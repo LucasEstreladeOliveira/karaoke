@@ -1106,7 +1106,7 @@ export class SingView {
       b.setAttribute('aria-checked', String(on));
     });
     this.$('.level-hint').textContent = {
-      easy: 'Within a semitone counts as spot on, relaxed timing, and you can sing in any key.',
+      easy: 'Just sing along! Most of the score is singing every line, in any key. Being near the notes and roughly on time adds the rest.',
       medium: 'Within half a semitone counts as spot on.',
       hard: 'Within a third of a semitone, and phrases must start on time.',
       expert: 'Pitch-perfect: within a sixth of a semitone, with very tight timing.',
