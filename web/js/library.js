@@ -8,6 +8,9 @@ import { renderFound, karaokeBody, LOOKING, noteHtml } from './finder.js';
 /** Lower case without accents, for searching: "Lilás" → "lilas". */
 const fold = (s) => String(s ?? '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
 
+/** One of four sleeve colours for a song without a cover, always the same for its title. */
+const tint = (title) => [...title].reduce((n, c) => n + c.codePointAt(0), 0) % 4;
+
 export class Library {
   constructor(root, { status }) {
     this.root = root;
@@ -20,12 +23,13 @@ export class Library {
 
     root.innerHTML = `
       <header class="lib-head">
-        <div class="brand"><span class="logo">♪</span><h1>Karaoke</h1></div>
+        <h1 class="wordmark" data-t="Karaoke">Karaoke</h1>
+        <nav class="lib-nav">
+          <a class="btn singers-btn" href="#/singers" title="Singers and their high scores">Singers</a>
+          <button class="btn party-btn" aria-expanded="false" title="Let guests add songs from their phones">Party</button>
+          <button class="btn primary add-song" aria-expanded="false">Add a song</button>
+        </nav>
         <input class="search" type="search" placeholder="Search songs, artists, albums" aria-label="Search songs, artists or albums">
-        <div class="engine-pill" title=""></div>
-        <a class="btn singers-btn" href="#/singers" title="Singers and their high scores">Singers</a>
-        <button class="btn party-btn" aria-expanded="false" title="Let guests add songs from their phones">Party</button>
-        <button class="btn primary add-song" aria-expanded="false">Add a song</button>
       </header>
       <section class="party" hidden aria-label="Party queue"></section>
       <div class="up-next" hidden></div>
@@ -47,6 +51,7 @@ export class Library {
         <p class="big">Add a song to start</p>
         <p>Type its name under <b>Add a song</b> and a karaoke version is found for you. Or drop audio files here (MP3, FLAC, WAV, M4A or OGG).</p>
       </div>
+      <footer class="lib-foot"><div class="engine-pill" title=""></div></footer>
       <div class="dropzone"><div>Drop to add to the library</div></div>`;
 
     this.list = root.querySelector('.songs');
@@ -159,7 +164,7 @@ export class Library {
       return `
         <li class="song" data-id="${s.id}">
           <button class="song-main" data-act="sing" aria-label="Sing ${esc(s.title)}"${ready ? '' : ' disabled'}>
-            <span class="cover${s.coverUrl ? '' : ' none'}" aria-hidden="true">${s.coverUrl ? `<img src="${esc(s.coverUrl)}" alt="" loading="lazy">` : '♪'}<i>▶</i></span>
+            <span class="cover${s.coverUrl ? '' : ` none c${tint(s.title)}`}" aria-hidden="true">${s.coverUrl ? `<img src="${esc(s.coverUrl)}" alt="" loading="lazy">` : `<b class="initial">${esc([...s.title][0] || '♪')}</b>`}<i>▶</i></span>
             <span class="song-text">
               <span class="song-title">${esc(s.title)}</span>
               <span class="song-artist">${esc(s.artist || 'Unknown artist')}${s.duration ? ` · ${fmtTime(s.duration)}` : ''}</span>

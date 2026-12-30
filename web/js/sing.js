@@ -39,7 +39,7 @@ export class SingView {
     this.wordsAvailable = false;
 
     root.innerHTML = `
-      <div class="sing-bg" aria-hidden="true"></div>
+      <div class="sing-bg" aria-hidden="true"><i class="beam"></i><i class="beam"></i><i class="beam"></i><i class="beam"></i><i class="floor"></i></div>
       <div class="stage"></div>
       <canvas class="lane" aria-hidden="true"></canvas>
       <div class="rating-pop" aria-live="polite"></div>
@@ -731,10 +731,10 @@ export class SingView {
     const range = 12; // semitones visible above and below the song's middle note
     const Y = (note) => h / 2 - ((note - this.laneCenter) / range) * (h / 2 - 8);
     const css = getComputedStyle(document.documentElement);
-    const accent = css.getPropertyValue('--accent').trim() || '#ffc94a';
+    const accent = css.getPropertyValue('--accent').trim() || '#ffd91a';
 
     // Lyric lines under their notes, so words and bars line up.
-    g.font = '600 12px system-ui, sans-serif';
+    g.font = '800 13px "M PLUS Rounded 1c", system-ui, sans-serif';
     g.textBaseline = 'bottom';
     for (const l of this.laneLines || []) {
       if (l.end < x0 || l.start > x0 + span) continue;

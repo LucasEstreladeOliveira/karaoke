@@ -249,6 +249,7 @@ export class Party {
 
     if (req.method === 'GET' && (p === '/' || p === '/guest' || p === '/index.html')) return this.serveStatic(res, 'guest.html', 'text/html; charset=utf-8');
     if (req.method === 'GET' && p === '/guest.js') return this.serveStatic(res, 'guest.js', 'text/javascript; charset=utf-8');
+    if (req.method === 'GET' && /^\/fonts\/[a-z0-9-]+\.woff2$/.test(p)) return this.serveStatic(res, `../${p.slice(1)}`, 'font/woff2');
     if (req.method === 'GET' && p === '/guest.css') return this.serveStatic(res, 'guest.css', 'text/css; charset=utf-8');
     if (req.method === 'GET' && p === '/finder.js') return this.serveStatic(res, '../js/finder.js', 'text/javascript; charset=utf-8');
 

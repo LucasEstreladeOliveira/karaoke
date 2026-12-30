@@ -37,7 +37,7 @@ const MIME = {
   '.png': 'image/png', '.jpg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif', '.ico': 'image/x-icon', '.webmanifest': 'application/manifest+json',
   '.mp3': 'audio/mpeg', '.wav': 'audio/wav', '.flac': 'audio/flac', '.ogg': 'audio/ogg',
   '.m4a': 'audio/mp4', '.aac': 'audio/aac', '.opus': 'audio/ogg', '.webm': 'audio/webm',
-  '.lrc': 'text/plain; charset=utf-8',
+  '.lrc': 'text/plain; charset=utf-8', '.woff2': 'font/woff2',
 };
 
 function defaultLibrary() {

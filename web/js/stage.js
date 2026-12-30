@@ -1,9 +1,12 @@
-// Karaoke lyric display: previous line, current line with a left-to-right wipe,
-// and the next lines. Shows a countdown before the first line and after long breaks.
+// Karaoke lyric display, laid out like a karaoke machine: two big lines low on the screen, the
+// upper one to the left and the lower one to the right. They take turns: while one is sung (it
+// fills with colour), the other already shows the line after it. Shows a countdown before the
+// first line and after long breaks, which always resume on the upper line.
 
 import { lineAt } from './lrc.js';
 
 const BREAK = 6;      // seconds of silence that count as an instrumental break
+const MIN_FIT = 0.62; // smallest size, as a share of the full one, before a long line wraps
 const COUNTDOWN = 3;  // seconds of countdown dots before singing resumes
 
 export class Stage {
@@ -11,28 +14,25 @@ export class Stage {
     this.root = root;
     this.root.innerHTML = `
       <div class="stage-lines">
-        <div class="ln prev"></div>
-        <div class="ln cur"><span class="wipe"></span></div>
-        <div class="ln next1"></div>
-        <div class="ln next2"></div>
+        <div class="countdown" aria-hidden="true"><i></i><i></i><i></i></div>
+        <div class="ln upper"></div>
+        <div class="ln lower"></div>
       </div>
-      <div class="countdown" aria-hidden="true"><i></i><i></i><i></i></div>
       <div class="stage-break"></div>
       <div class="sheet"><div class="sheet-inner"></div></div>`;
     this.el = {
-      prev: root.querySelector('.prev'),
-      cur: root.querySelector('.cur'),
-      wipe: root.querySelector('.wipe'),
-      next1: root.querySelector('.next1'),
-      next2: root.querySelector('.next2'),
       count: root.querySelector('.countdown'),
       brk: root.querySelector('.stage-break'),
       sheet: root.querySelector('.sheet'),
       sheetInner: root.querySelector('.sheet-inner'),
     };
+    this.rows = [...root.querySelectorAll('.ln')].map((el) => ({ el, line: null, words: [] }));
     this.duration = 0;
     this.lines = [];
-    this.idx = -2;
+    this.slots = [];
+    this.shown = null; // what the two rows show now, to redraw them only when it changes
+    window.addEventListener('resize', () => this._fitAll());
+    document.fonts?.ready.then(() => this._fitAll());
     this.synced = false;
   }
 
@@ -45,7 +45,9 @@ export class Stage {
     this.year = year;
     this.cover = cover;
     this.brkKey = null;
-    this.idx = -2;
+    this.slots = parsed.synced ? rowsFor(this.lines) : [];
+    this.shown = null;
+    for (const row of this.rows) this._setRow(row, null);
     this.root.classList.toggle('plain', !parsed.synced);
     this.root.classList.toggle('empty', !this.lines.some((l) => l.text));
     if (!parsed.synced) this._renderPlain();
@@ -65,10 +67,7 @@ export class Stage {
   }
 
   _renderPlain() {
-    const { prev, wipe, next1, next2, count, brk } = this.el;
-    prev.textContent = next1.textContent = next2.textContent = '';
-    count.classList.remove('on');
-    wipe.textContent = '';
+    this.el.count.classList.remove('on');
     if (!this.lines.some((l) => l.text)) {
       this.el.sheetInner.textContent = '';
       this._setBreak('empty', `${this._titleCard()}<em>No lyrics yet. Add them with the Lyrics button.</em>`);
@@ -83,14 +82,12 @@ export class Stage {
     if (!this.synced) return this._updatePlain(t);
     const lines = this.lines;
     const i = lineAt(lines, t);
-    if (i !== this.idx) { this.idx = i; this._renderAround(i); }
 
     // Countdown before the first line or after a long break.
     const nextIdx = i + 1;
     const next = lines[nextIdx];
     const cur = lines[i];
-    const gapStart = cur ? (cur.text ? lineEnd(lines, i) : cur.time) : 0;
-    const inBreak = next && (!cur || !cur.text || t > lineEnd(lines, i)) && next.time - gapStart >= BREAK;
+    const inBreak = !!next && (!cur || !cur.text || t > lineEnd(lines, i)) && isBreak(lines, nextIdx);
     const until = next ? next.time - t : Infinity;
     const showCount = inBreak && until <= COUNTDOWN && until > 0;
     this.el.count.classList.toggle('on', showCount);
@@ -98,35 +95,83 @@ export class Stage {
       const dots = this.el.count.children;
       for (let k = 0; k < 3; k++) dots[k].classList.toggle('gone', until < COUNTDOWN - k);
     }
-    this.root.classList.toggle('in-break', !!inBreak && until > COUNTDOWN);
+    this.root.classList.toggle('in-break', inBreak && until > COUNTDOWN);
     if (!cur && inBreak && until > COUNTDOWN) this._setBreak('title', this._titleCard());
-    else if (inBreak && until > COUNTDOWN) this._setBreak('note', '<span class="note">♪</span>');
+    else if (inBreak && until > COUNTDOWN) this._setBreak('note', '<span class="note">♪ ♪ ♪</span>');
     else this._setBreak('', '');
 
-    // Wipe progress through the current line.
-    let p = 0;
-    if (cur && cur.text) p = progress(lines, i, t);
-    this.el.cur.style.setProperty('--p', `${(p * 100).toFixed(2)}%`);
+    this._showRows(i, inBreak || !cur?.text);
+
+    // Fill the line being sung; lines already sung stay filled, the ones to come stay white.
+    for (const row of this.rows) {
+      if (row.line === null) continue;
+      this._fill(row, row.line < i ? 1 : row.line === i ? progress(lines, i, t) : 0);
+    }
   }
 
-  _renderAround(i) {
+  /** Put the line being sung (or, in a pause, the line to come) and the one after it in their rows. */
+  _showRows(i, pause) {
+    const key = `${i}|${pause}`;
+    if (key === this.shown) return;
+    this.shown = key;
     const L = this.lines;
-    const text = (k) => (L[k] && L[k].text) || '';
-    // When sitting on a blank (break) line, show the upcoming line as "current" but unsung.
-    const curText = text(i);
-    this.el.prev.textContent = text(i - 1);
-    this.el.wipe.textContent = curText;
-    let n = i + 1;
-    this.el.next1.textContent = text(n);
-    this.el.next2.textContent = text(n + 1);
-    if (!curText) {
-      this.el.wipe.textContent = text(n);
-      this.el.next1.textContent = text(n + 1);
-      this.el.next2.textContent = text(n + 2);
-      this.el.cur.style.setProperty('--p', '0%');
+    let k = pause ? i + 1 : i;
+    while (k < L.length && !L[k].text) k++;
+    if (k >= L.length) return; // the song is over: the last lines stay up
+    let n = k + 1;
+    while (n < L.length && !L[n].text) n++;
+    const row = this.rows[this.slots[k]], other = this.rows[1 - this.slots[k]];
+    this._setRow(row, k);
+    // After a break the lyrics start again on the upper row, so the next line may want the row
+    // being sung: then it waits, and the line before stays where it is.
+    if (n < L.length && this.slots[n] !== this.slots[k]) this._setRow(other, n);
+    else {
+      let m = k - 1;
+      while (m >= 0 && !L[m].text) m--;
+      this._setRow(other, m >= 0 && !pause && this.slots[m] !== this.slots[k] ? m : null);
     }
-    this.el.cur.classList.toggle('waiting', !curText);
   }
+
+  _setRow(row, k) {
+    if (row.line === k) return;
+    row.line = k;
+    row.p = null;
+    const words = k === null ? [] : splitWords(this.lines[k].text);
+    row.el.innerHTML = words.length ? `<span class="fit">${words.map((w) => `<span class="w" data-t="${esc(w.text)}">${esc(w.text)}</span>${w.space}`).join('')}</span>` : '';
+    const els = row.el.querySelectorAll('.w');
+    row.words = words.map((w, j) => ({ el: els[j], from: w.from, to: w.from + w.text.length }));
+    row.length = k === null ? 0 : this.lines[k].text.length;
+    this._fit(row);
+  }
+
+  /** Fill a row up to `p` (0-1), word by word, so it also reads right on a line that wraps. */
+  _fill(row, p) {
+    if (row.p === p) return;
+    row.p = p;
+    const at = p * row.length;
+    for (const w of row.words) {
+      const f = Math.max(0, Math.min(1, (at - w.from) / (w.to - w.from)));
+      if (f === w.f) continue;
+      w.f = f;
+      w.el.style.setProperty('--p', f.toFixed(4));
+      w.el.classList.toggle('lit', f > 0);
+    }
+  }
+
+  /** Shrink a long line to fit on one row; one that would get too small wraps instead. */
+  _fit(row) {
+    const inner = row.el.firstElementChild;
+    if (!inner) return;
+    row.el.classList.remove('wrap');
+    row.el.style.setProperty('--fit', '1');
+    const room = row.el.clientWidth, need = inner.offsetWidth;
+    if (!room || need <= room) return;
+    const fit = (room / need) * 0.99;
+    row.el.classList.toggle('wrap', fit < MIN_FIT);
+    row.el.style.setProperty('--fit', Math.max(MIN_FIT, fit).toFixed(3));
+  }
+
+  _fitAll() { for (const row of this.rows) this._fit(row); }
 
   // Unsynced lyrics: scroll the whole sheet in step with the song.
   _updatePlain(t) {
@@ -136,6 +181,29 @@ export class Stage {
     const frac = Math.max(0, Math.min(1, (t - 8) / Math.max(1, this.duration - 20)));
     sheet.scrollTop = room * frac;
   }
+}
+
+/** Is there a long instrumental gap right before line k? */
+function isBreak(lines, k) {
+  const before = lines[k - 1];
+  const from = before ? (before.text ? lineEnd(lines, k - 1) : before.time) : 0;
+  return lines[k].time - from >= BREAK;
+}
+
+/** The row each line is sung on (0 upper, 1 lower): they alternate, and restart after a break. */
+export function rowsFor(lines) {
+  let last = 1;
+  return lines.map((l, k) => {
+    if (!l.text) return null;
+    last = isBreak(lines, k) ? 0 : 1 - last;
+    return last;
+  });
+}
+
+/** The words of a line, with where each starts. Chinese and Japanese split at every character. */
+export function splitWords(text) {
+  return [...text.matchAll(/([\u3040-\u30ff\u3400-\u9fff]|[^\s\u3040-\u30ff\u3400-\u9fff]+)(\s*)/g)]
+    .map((m) => ({ text: m[1], space: m[2], from: m.index }));
 }
 
 /** When the current line is considered sung through. */
