@@ -79,12 +79,14 @@ export function promptFrom(lines, max = 600) {
 
 /**
  * Transcribe a 16 kHz mono WAV. Returns [{ text, start, end }] words in seconds.
- * lang: "auto" or a code like "pt"; prompt: optional hint text.
+ * lang: "auto" or a code like "pt"; prompt: optional hint text; context: false makes every 30 s
+ * stand alone (a loop then can't carry on through the song; no hint is used either).
  */
-export async function transcribe(wav16k, { bin, model, lang = 'auto', prompt = '', threads = Math.max(2, os.cpus().length - 1), log = () => {}, onProgress = () => {} }) {
+export async function transcribe(wav16k, { bin, model, lang = 'auto', prompt = '', context = true, threads = Math.max(2, os.cpus().length - 1), log = () => {}, onProgress = () => {} }) {
   const outBase = wav16k.replace(/\.wav$/, '');
   const args = ['-m', model, '-f', wav16k, '-l', lang, '-t', String(threads), '-ml', '1', '-sow', '-ojf', '-of', outBase, '-np', '-pp'];
-  if (prompt) args.push('--prompt', prompt);
+  if (!context) args.push('-mc', '0');
+  else if (prompt) args.push('--prompt', prompt);
   // Word times from Whisper's own timestamp tokens drift badly on music (seconds). DTW aligns every
   // token to the audio through the model's attention and is far more precise. It needs a preset
   // for the model, and flash attention off (whisper.cpp silently skips DTW otherwise).
@@ -105,6 +107,13 @@ export async function transcribe(wav16k, { bin, model, lang = 'auto', prompt = '
   if (res.status !== 0) throw new Error(`whisper failed: ${(res.stderr || res.error?.message || '').trim().split('\n').slice(-3).join(' ')}`);
   const json = JSON.parse(fs.readFileSync(`${outBase}.json`, 'utf8'));
   return parseTranscript(json);
+}
+
+/** Transcribe several short WAVs (the model is loaded once) → their texts. */
+export async function transcribeClips(files, { bin, model, lang = 'auto', threads = Math.max(2, os.cpus().length - 1) }) {
+  const res = await run(bin, ['-m', model, '-l', lang, '-t', String(threads), '-mc', '0', '-nt', '-otxt', '-np', ...files.flatMap((f) => ['-f', f])], () => {});
+  if (res.status !== 0) throw new Error(`whisper failed: ${res.stderr.trim().split('\n').slice(-3).join(' ')}`);
+  return files.map((f) => { try { return fs.readFileSync(`${f}.txt`, 'utf8').replace(/\s+/g, ' ').trim(); } catch { return ''; } });
 }
 
 /**

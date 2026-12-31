@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { normalize, similarity, alignSequences, syncLines } from '../scripts/sync/align.mjs';
 import { onsetContrast, snapToOnsets, fitToOnsets } from '../scripts/sync/audio.mjs';
+import { sungParts, silentLines, moveToVoice, snapToPhrases } from '../scripts/sync/voice.mjs';
 import { parseTranscript, promptFrom } from '../scripts/sync/whisper.mjs';
 
 test('words are compared without accents, case or punctuation', () => {
@@ -134,4 +135,70 @@ test('sync progress moves on between Whisper reports and estimates the time left
   assert.equal(syncProgress(sync, ms(80)).left, 'about 3 min left'); // 65 points at 20 a minute
   assert.equal(syncProgress({ ...sync, paceFrom: 0.35 }, ms(80)).left, '', 'no pace yet: no estimate');
   assert.equal(syncProgress({ ...sync, progress: 0.12, paceFrom: 0.03 }, ms(80)).left, '', 'early steps: no estimate');
+});
+
+test('a line timed in a silent intro moves to where the singer comes in', () => {
+  const rate = 1000, vocals = new Float32Array(60 * rate);
+  const sing = (a, b) => { for (let i = a * rate; i < b * rate; i++) vocals[i] = i % 2 ? 0.5 : -0.5; };
+  sing(20, 25); sing(26, 30); sing(50, 55);
+  const parts = sungParts(vocals, rate);
+  assert.equal(parts.length, 3);
+  const line = (text, time, old = null) => ({ text, time, old, words: text.split(' ').map((w, k) => ({ text: w, time: time + k * 0.1 })) });
+  const lines = [line('ando tão perdido', 11), line('longe já se vão', 26), line('sério o que', 35, 51)];
+  lines[1].old = 27;
+  assert.equal(silentLines(lines, parts), 2);
+  assert.equal(moveToVoice(lines, parts), 2);
+  assert.ok(Math.abs(lines[0].time - 20) < 0.06);
+  assert.ok(lines[0].words.every((w, i, a) => w.time >= 19.9 && w.time < 26 && (!i || w.time > a[i - 1].time)));
+  assert.equal(lines[1].time, 26);              // sung: left alone
+  assert.ok(Math.abs(lines[2].time - 50) < 0.11); // its old time, moved with its neighbour
+  assert.equal(silentLines(lines, parts), 0);
+});
+
+test('guessed lines go to the next phrase, and first words after a break to the voice', () => {
+  const parts = [{ start: 110, end: 115.7 }, { start: 117.1, end: 119.2 }, { start: 120.2, end: 129 }, { start: 180, end: 191 }];
+  const line = (source, time, ...at) => ({ text: at.map(() => 'la').join(' '), time, source, words: at.map((t) => ({ text: 'la', time: t })) });
+  const lines = [line('whisper', 114.6, 114.6, 117.2, 117.6), line('kept', 117.8, 117.8, 118.2), line('whisper', 124.8, 124.8, 125.5), line('whisper', 182, 182, 183)];
+  assert.equal(snapToPhrases(lines, parts), 2);
+  assert.deepEqual(lines.map((l) => l.time), [114.6, 120.2, 124.8, 180]);
+  assert.ok(lines[1].words[1].time > 120.2 && lines[1].words[1].time < 124.8);
+  assert.deepEqual(lines[3].words.map((w) => w.time), [180, 183]);
+});
+
+test('a first word followed by a pause still starts its line', () => {
+  const parts = [{ start: 169, end: 172 }, { start: 180, end: 180.8 }, { start: 181.9, end: 191 }];
+  const lines = [{ text: 'sério o que', time: 182, source: 'whisper', words: [{ text: 'sério', time: 182 }, { text: 'o', time: 182.2 }, { text: 'que', time: 182.4 }] }];
+  assert.equal(snapToPhrases(lines, parts), 1);
+  assert.equal(lines[0].time, 180);
+});
+
+test('gaps of the best transcript are filled from the other tries', async () => {
+  const { mergeTries, recognised } = await import('../scripts/sync/merge.mjs');
+  const texts = ['walking down the empty street', 'nobody knows my name tonight', 'silver rivers running cold', 'carry me across the water'];
+  const lines = texts.map((text) => ({ text, time: null, words: null }));
+  const say = (i, t) => texts[i].split(' ').map((text, k) => ({ text, start: t + k * 0.4, end: t + k * 0.4 + 0.3, dtw: true }));
+  const a = [...say(0, 10), ...say(1, 15), ...say(3, 30)], b = [...say(0, 12), ...say(2, 22)];
+  const words = mergeTries(lines, [b, a]);
+  assert.equal(recognised(lines, words), 4);
+  assert.equal(words.find((w) => w.text === 'walking').start, 10); // the best try's own times stay
+  assert.equal(words.find((w) => w.text === 'silver').start, 22);
+});
+
+test('a chorus matched to the wrong repeat goes back to where the lyrics had it', async () => {
+  const { settle } = await import('../scripts/sync/reference.mjs');
+  const old = [10, 14, 18, 22, 26, 30, 34, 38, 60, 64, 68, 72];
+  const parts = old.map((t) => ({ start: t + 0.5, end: t + 3.5 }));
+  const mk = (times) => old.map((o, i) => ({ text: `these are the words of line ${i}`, old: o, time: times[i], words: [], source: 'whisper' }));
+  const squeezed = mk([10.5, 14.5, 18.5, 22.5, 26.5, 30.5, 34.5, 38.5, 39, 39.3, 39.6, 72.5]);
+  assert.equal(settle(squeezed, parts), 3);
+  assert.deepEqual(squeezed.slice(8, 11).map((l) => l.time), [60.5, 64.5, 68.5]);
+  // Heard again at both places: the words are where Whisper had them.
+  const { listenAgain } = await import('../scripts/sync/reference.mjs');
+  const moved = mk(old.map((t, i) => t + (i === 5 ? 2.6 : 0.5)));
+  const heardAt = await listenAgain(moved, async (starts) => starts.map((t) => (t > 31 ? 'these are the words of line 5' : 'something else')));
+  assert.equal(settle(moved, parts, heardAt), 0);
+  // The old time of one line is in a silence and Whisper's is sung: Whisper is right.
+  const late = mk(old.map((t) => t + 0.5));
+  late[8].old = 45;
+  assert.equal(settle(late, parts), 0);
 });

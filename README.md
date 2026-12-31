@@ -42,6 +42,8 @@ Downloading from YouTube is for your personal use; YouTube's terms don't allow i
 
 Install Demucs with `scripts/install-demucs.sh` (Arch/Omarchy or macOS). Both apps detect it automatically and split new songs as you add them. The web server also splits, in the background and at low priority, every song that has lyrics, plus any song as soon as it gets lyrics or you open it to sing (that one goes first, and the sing view switches to the clean instrumental by itself, at the next pause if it's playing). About 4–5 minutes a song on an M1 CPU; Demucs on the M1's GPU (`mps`) was twice as slow, so the default is the CPU.
 
+**Lyric timing on new songs.** Every song you add gets its lyrics timed to the singer by Whisper, by itself. For your own audio files that happens as soon as the song has lyrics and Demucs has separated the singer, because line starts are checked against the voice alone. Karaoke tracks use the original recording's singer (above). Without Demucs, Whisper listens to the full mix.
+
 ## Hooking up the home theater
 
 ```

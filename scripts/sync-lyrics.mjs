@@ -16,7 +16,10 @@ import path from 'node:path';
 import { parseLrc, formatStamp } from '../web/js/lrc.js';
 import { syncLines } from './sync/align.mjs';
 import { loadSong, voiceShare, snapToOnsets, fitToOnsets, resample, writeWav, tmpDir } from './sync/audio.mjs';
-import { findWhisper, transcribe, promptFrom } from './sync/whisper.mjs';
+import { findWhisper, transcribe, transcribeClips, promptFrom } from './sync/whisper.mjs';
+import { sungParts, silentLines, moveToVoice, snapToPhrases } from './sync/voice.mjs';
+import { settle, listenAgain, CLIP } from './sync/reference.mjs';
+import { mergeTries, recognised } from './sync/merge.mjs';
 import { detectLanguage } from './sync/lang.mjs';
 
 const HELP = `Sync lyrics to a song.
@@ -176,14 +179,43 @@ async function main() {
     if (!w.error) {
       const listen = o.listen || (audio.vocalSource === 'demucs' ? 'vocals' : 'mix');
       const wav = path.join(tmp, 'listen.wav');
-      writeWav(wav, resample(listen === 'vocals' ? audio.vocals : audio.mix, audio.rate, 16000), 16000);
-      const heard = await transcribe(wav, { ...w, lang: o.lang, prompt: o.prompt ? promptFrom(lines) : '', log, onProgress: within(PHASE.listen) });
+      const parts = audio.vocalSource === 'demucs' ? sungParts(audio.vocals, audio.rate) : [];
+      // Whisper sometimes loops or skips on music. When it recognised too little, listen again
+      // without hint or context, then to the full mix, and fill the gaps of the best try with
+      // what the others heard there.
+      const tries = [[listen, o.prompt, true], [listen, false, false], ...(listen === 'vocals' && !o.listen ? [['mix', o.prompt, true], ['mix', false, false]] : [])];
+      const all = [];
+      let heard = [];
+      for (const [k, [what, hint, context]] of tries.entries()) {
+        writeWav(wav, resample(what === 'vocals' ? audio.vocals : audio.mix, audio.rate, 16000), 16000);
+        const [a, b] = PHASE.listen, at = (x) => a + (b - a) * (1 - 0.5 ** k + x * 0.5 ** (k + 1));
+        all.push(await transcribe(wav, { ...w, lang: o.lang, context, prompt: hint ? promptFrom(lines) : '', log, onProgress: (p) => progress(at(p)) }));
+        heard = mergeTries(lines, all, parts);
+        const good = recognised(lines, heard, parts), total = lines.filter((l) => l.text).length;
+        log(`Try ${k + 1} (${what}${hint ? ', with the lyrics as a hint' : ''}): ${recognised(lines, all[k], parts)} of ${total} lines recognised where someone sings, ${good} with the tries together`);
+        if (good >= total * 0.8) break;
+      }
       progress(PHASE.listen[1]);
       const precise = heard.filter((h) => h.dtw).length;
       log(`Whisper heard ${heard.length} words${precise ? ` (${precise} with precise DTW timing)` : ''}`);
       result = { precise: precise > heard.length / 2 };
       result = { ...syncLines(lines, heard), precise: result.precise };
       const s = result.stats;
+      // Where Whisper and the lyrics' own times disagree: listen to both places again.
+      const heardAt = parts.length ? await listenAgain(result.lines, (starts) => {
+        log(`Listening again to ${starts.length} places where the old and new times disagree`);
+        const files = starts.map((t, i) => {
+          const f = path.join(tmp, `clip-${i}.wav`), from = Math.round(t * audio.rate);
+          writeWav(f, resample(audio.vocals.subarray(from, from + CLIP * audio.rate), audio.rate, 16000), 16000);
+          return f;
+        });
+        return transcribeClips(files, { ...w, lang: o.lang });
+      }).catch((e) => { log(e.message); return null; }) : null;
+      s.settled = settle(result.lines, parts, heardAt);
+      if (s.settled) log(`${s.settled} lines were matched to the wrong place: put back where the lyrics had them`);
+      s.moved = moveToVoice(result.lines, parts) + snapToPhrases(result.lines, parts);
+      s.silent = silentLines(result.lines, parts);
+      if (parts.length) log(`Moved ${s.moved} line starts onto the singing${s.silent ? `; ${s.silent} still start while nobody sings` : ''}`);
       log(`Matched ${s.wordsMatched} of ${s.words} lyric words; ${s.whisper} of ${s.lines} lines placed by what was sung`);
       if (s.whisper < s.lines * 0.3) log('Few lines were recognised: check the result, or try --lang, --listen vocals or a larger model');
       method = 'whisper';

@@ -187,7 +187,7 @@ async function pump() {
   working = true;
   try { await separate(id); }
   catch (err) { console.error(`[separate ${id}]`, err); }
-  finally { working = false; pump(); }
+  finally { working = false; await releaseSync(id).catch(() => {}); pump(); }
 }
 
 function setStems(id, patch) {
@@ -260,8 +260,7 @@ async function resumeQueue() {
       queue.push(s.id);
     }
     if (s.sync?.state === 'running' || s.sync?.state === 'queued') {
-      await setSync(s.id, { state: 'queued', stage: null });
-      syncQueue.push(s.id);
+      await queueSync(s.id);
     }
     if (s.fetch?.state === 'running') fetchKaraoke(s.id); // interrupted download: start again
     else if (s.kind === 'karaoke' && s.fetch?.state === 'done' && (s.melodyJob?.state !== 'error' || (s.melodyJob.version || 1) < ORIGINAL_JOB)) {
@@ -304,7 +303,27 @@ function setSync(id, patch) {
 
 async function queueSync(id) {
   await setSync(id, { state: 'queued', stage: null, error: null, note: null });
+  if (await syncNeedsStems(id)) return; // releaseSync carries on once the singer is separated
   if (!syncQueue.includes(id)) syncQueue.push(id);
+  pumpSync();
+}
+
+/**
+ * The timing is checked against the singer alone (scripts/sync/voice.mjs), so a new song's lyrics
+ * wait for Demucs. Without Demucs, or if it failed on this song, Whisper listens to the full mix.
+ */
+async function syncNeedsStems(id) {
+  const state = (await readMeta(id)).stems?.state || 'none';
+  if (state === 'done' || state === 'error' || !(await findDemucs())) return false;
+  await wantStems(id);
+  return true;
+}
+
+/** Demucs is finished with this song, well or not: time its lyrics if they were waiting for it. */
+async function releaseSync(id) {
+  const meta = await readMeta(id);
+  if (meta.kind === 'karaoke' || meta.sync?.state !== 'queued' || syncQueue.includes(id) || syncing?.id === id) return;
+  syncQueue.push(id);
   pumpSync();
 }
 
@@ -1307,7 +1326,7 @@ async function karaokeMelody(id) {
           await updateMeta(id, (m) => {
             m.offset = 0; // the new times match this track
             m.lyricsTime = 'karaoke';
-            m.timing = { state: 'done', heard: s.whisper, lines: s.lines, lang: report.lang, from: lib ? 'library' : 'youtube', ...(original || {}), shift: +r.shift.toFixed(2), tempo: +r.tempo.toFixed(3), at: new Date().toISOString() };
+            m.timing = { state: 'done', heard: s.whisper, lines: s.lines, moved: s.moved, silent: s.silent, settled: s.settled, lang: report.lang, from: lib ? 'library' : 'youtube', ...(original || {}), shift: +r.shift.toFixed(2), tempo: +r.tempo.toFixed(3), at: new Date().toISOString() };
           });
           console.log(`[original ${id}] lyrics timed by Whisper: ${s.whisper}/${s.lines} lines heard`);
         }
