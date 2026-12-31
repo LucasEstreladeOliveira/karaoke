@@ -25,7 +25,7 @@ export class SingView {
   constructor(root, engine) {
     this.root = root;
     this.engine = engine;
-    this.mic = new Mic(engine.ctx);
+    this.mic = new Mic(engine.ctx, engine.master);
     this.song = null;
     this.raf = 0;
     this.idleTimer = 0;
@@ -95,6 +95,10 @@ export class SingView {
               <b>Home theater</b>
               <span>Mics plug into the home theater. Its mic out goes to the computer for scoring.</span>
             </button>
+            <button class="setup-opt" data-setup="mixed" role="radio">
+              <b>Home theater, mixed output</b>
+              <span>Its only output has the music and the mics together. The music is taken out before scoring.</span>
+            </button>
             <button class="setup-opt" data-setup="computer" role="radio">
               <b>This computer</b>
               <span>No home theater: a USB mic into the computer, music on its speakers or headphones.</span>
@@ -106,7 +110,11 @@ export class SingView {
             <div class="meter" title="Input level"><i></i></div>
           </div>
           <p class="hint setup-hint"></p>
-          <label class="check"><input type="checkbox" class="opt-duet"> Duet: two mics, two scores</label>
+          <div class="unmix" hidden>
+            <button class="btn unmix-check" type="button">Check the music removal</button>
+            <p class="hint unmix-note" aria-live="polite"></p>
+          </div>
+          <label class="check duet-check"><input type="checkbox" class="opt-duet"> Duet: two mics, two scores</label>
           <div class="mic-row duet-row">
             <select class="mic-dev2" aria-label="Second mic"></select>
             <div class="meter" title="Level of the first mic"><i></i></div>
@@ -130,7 +138,7 @@ export class SingView {
             <label class="slider"><span>Mic volume</span><input class="mic-vol" type="range" min="0" max="2" step="0.01"></label>
             <label class="slider"><span>Echo</span><input class="mic-rev" type="range" min="0" max="1" step="0.01"></label>
           </div>
-          <label class="slider" title="If your notes show up late in the pitch lane, raise this (sound systems with their own delay need it)">
+          <label class="slider delay-row" title="If your notes show up late in the pitch lane, raise this (sound systems with their own delay need it)">
             <span>Delay correction</span>
             <input class="opt-delay" type="range" min="0" max="400" step="10">
             <output class="opt-delay-out"></output>
@@ -183,10 +191,16 @@ export class SingView {
     $('.mic-dev').onchange = (e) => { if (this.mic.on) this.toggleMic(e.target.value); else this.mic.set('deviceId', e.target.value); };
     root.querySelectorAll('.setup-opt').forEach((b) => {
       b.onclick = async () => {
+        if (b.dataset.setup === this.mic.settings.setup || this.checking) return;
         try { await this.mic.setSetup(b.dataset.setup); } catch (err) { toast(`Microphone: ${err.message}`, 'error'); }
+        this.unmixResult = null;
+        this.resetScore();
+        this.sizeLane();
         this.paintMicPanel();
       };
     });
+    $('.unmix-check').onclick = () => this.checkUnmix();
+    this.mic.onUnmix = () => this.onUnmix();
     const bind = (sel, key, after) => {
       const el = $(sel);
       el.onchange = () => { this.mic.set(key, el.type === 'checkbox' ? el.checked : Number(el.value)); after?.(); this.paintMicPanel(); };
@@ -1076,15 +1090,78 @@ export class SingView {
     if (!panel.hidden) { await this.fillDevices(); this.paintMicPanel(); }
   }
 
+  /** Mixed output: play noise with nobody singing, and say how well it can be taken out. */
+  async checkUnmix() {
+    if (this.checking) return;
+    this.checking = true;
+    this.unmixResult = null;
+    this.engine.pause();
+    this.paintMicPanel();
+    try {
+      if (!this.mic.on) await this.toggleMic();
+      const unmixer = this.mic.unmixer;
+      if (unmixer) {
+        const result = await unmixer.check();
+        if (unmixer === this.mic.unmixer) this.unmixResult = result;
+      }
+    } catch (e) { toast(`Microphone: ${e.message}`, 'error'); }
+    this.checking = false;
+    this.paintMicPanel();
+  }
+
+  /** How well the music is being taken out has changed. */
+  onUnmix() {
+    if (!this.song || this.checking) return;
+    const state = this.mic.unmixer?.state;
+    if (this.engine.playing) this.unmixResult = null; // the song says more than the check did
+    if (state === 'poor' && !this.warnedPoor) {
+      this.warnedPoor = true;
+      toast('Some music is still getting into the score. See Mic & score.');
+    }
+    this.paintMicPanel();
+  }
+
+  unmixText() {
+    if (this.checking) return 'Listening… you should hear a few seconds of noise. Nobody sing, please.';
+    const r = this.unmixResult;
+    const fix = 'Turn off surround modes, sound effects and automatic volume on the home theater.';
+    const loud = 'The input is too loud and distorts. Turn it down (the home theater\'s volume, or the input level on this computer).';
+    if (r) {
+      return {
+        good: `Works well: the music comes back after ${r.ms} ms and is turned down by ${Math.round(r.removed)} dB.`,
+        poor: `Only ${Math.round(r.removed)} dB of the music can be taken out, so it may still score. ${fix}`,
+        loud,
+        missing: 'The noise was not found in this input. Check the cable, the chosen input and the volume.',
+      }[r.state];
+    }
+    if (!this.mic.unmixer) return 'Turn the mic on, then check it once with nobody singing.';
+    return {
+      waiting: 'Waiting for music to recognise it in this input.',
+      learning: 'Music recognised. Learning how it sounds through the home theater…',
+      good: 'The music is being taken out.',
+      poor: `Some music is still getting through, so it may score. ${fix}`,
+      loud,
+      clean: 'No music was found in this input, so it is scored as it is. If you can hear music in it, run the check.',
+    }[this.mic.unmixer.state];
+  }
+
   paintMicPanel() {
     const s = this.mic.settings;
-    const home = s.setup === 'home';
+    const mixed = !!SETUPS[s.setup]?.mixed;
+    const home = s.setup === 'home' || mixed;
+    this.$('.unmix').hidden = !mixed;
+    this.$('.duet-check').hidden = mixed;
+    this.$('.delay-row').hidden = mixed; // measured
+    this.$('.unmix-check').disabled = !!this.checking;
+    this.$('.unmix-note').textContent = mixed ? this.unmixText() : '';
     this.root.querySelectorAll('.setup-opt').forEach((b) => {
       const on = b.dataset.setup === s.setup;
       b.classList.toggle('on', on);
       b.setAttribute('aria-checked', String(on));
     });
-    this.$('.setup-hint').textContent = home
+    this.$('.setup-hint').textContent = mixed
+      ? 'Pick the input the home theater\'s line, REC or headphone output is connected to (never its speaker terminals). Both mics count as one singer.'
+      : home
       ? 'Pick the input the home theater\'s mic out is connected to (for example a USB audio interface). You already hear yourself through the amplifier, so the computer only listens.'
       : this.mic.duet && this.mic.split ? 'Pick the input both mics are plugged into. Echo cancellation is off, or it would mix the two mics: use headphones, or keep the music low.'
       : 'Pick your USB mic. Music from the speakers is filtered out of the mic. With headphones you can also hear yourself with echo.';

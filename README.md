@@ -71,6 +71,7 @@ Lyrics are laid out like on a karaoke machine: two big outlined lines low on the
 Open **Mic & score** in the sing view and pick your setup:
 
 * **Home theater.** The mics plug into the home theater, so you hear yourself through its amplifier with no delay. Connect its *mic out* to the computer (a USB audio interface) and choose that input. The computer only listens.
+* **Home theater, mixed output.** (Web app only.) For a home theater whose only output has the music and the mics together. Connect its line, REC or headphone output to the computer, never the speaker terminals. The app knows the music it plays, so it takes it out and scores what is left ([below](#scoring-from-a-mixed-output)).
 * **This computer.** No home theater: a USB mic straight into the computer, with music on its speakers or headphones. In the browser, echo cancellation keeps the music out of the mic; in the Linux app, headphones work best. You can also turn on *Hear my voice through the speakers* (with echo).
 
 | Part | Weight | How it's measured |
@@ -95,6 +96,18 @@ Pick a difficulty in **Mic & score**. The note bars in the pitch lane get thinne
 **Easy is about joining in.** Coverage is 70% of the score, Pitch 20% and Timing 10%. Singing 80% of the melody counts as all of it, so breaths cost nothing. Singing every line gets a good grade even when it's out of tune; being near the notes and roughly on time makes it perfect. (With Whisper: Coverage 60%, Pitch 15%, Words 15%, Timing 10%. Without a melody: Coverage 85%, Timing 15%.) Because Coverage only asks if you're singing, use headphones or keep the music low, so that the mic doesn't hear the song and count it as you.
 
 While you sing, each lyric line gets a rating (Perfect, Great, Good, Miss), but the score stays secret until the end. Then comes the reveal: a drumroll, the three parts filling up, the number spinning to a stop, your grade (S ≥ 90, A ≥ 80, B ≥ 65, C ≥ 50, D) and confetti for the best results. Click or press any key to skip it. The best score (and its level) shows in the library. Raise *Delay correction* if your dots in the pitch lane trail the notes.
+
+### Scoring from a mixed output
+
+With *Home theater, mixed output*, an adaptive filter learns how the music changes on its way through the home theater (delay, volume, tone, each stereo channel) and subtracts it from the input, guide vocal included. Pitch, coverage, timing and the word check then hear only the voice (`web/js/cancel.js`).
+
+1. Pick the setup and the input in **Mic & score**, and press **Check the music removal** with nobody singing. It plays 6 seconds of noise and says how much can be taken out.
+2. Sing. The filter keeps adjusting during the song, and the panel says if too much music is still getting through. Nothing is scored for the first 3 seconds or so if the delay isn't known yet.
+
+* The delay is measured, so there is no *Delay correction* to set.
+* Turn off surround modes, karaoke effects and automatic volume: they change the music in ways that can't be subtracted. Fixed bass and treble are fine.
+* If you can, use one USB audio interface for both the music out and the mixed signal in. Two devices have slightly different clocks, and the music is then taken out less well.
+* Both mics come mixed together, so there are no duets.
 
 ### Duets: two mics, two scores
 

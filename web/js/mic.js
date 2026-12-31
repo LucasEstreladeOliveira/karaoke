@@ -2,10 +2,12 @@
 //   1. Listening, for scoring: pitch is read from the input several times a second.
 //   2. Monitoring (optional): your voice, with echo, through the speakers.
 //
-// Two setups:
+// Three setups:
 //   home     The mics plug into the home theater, whose amplifier already plays them with no
 //            delay. Its "mic out" goes into the computer (USB audio interface) only for scoring,
 //            so monitoring stays off.
+//   mixed    As above, but the home theater only has an output with music and mics together. The app
+//            knows the music it plays, so it takes it out (see cancel.js) and scores what is left.
 //   computer No home theater: a USB mic straight into the computer, music on its speakers or
 //            headphones. Echo cancellation keeps the music out of the mic so it isn't scored.
 //
@@ -14,15 +16,18 @@
 // duets turn themselves off and `onDuetOff` gets a short note saying why.
 
 import { resampleTo16k, yin, NEEDED, RATE } from './pitch.js';
+import { Unmixer } from './unmix.js';
 
 export const SETUPS = {
   home: { label: 'Home theater', monitor: false, echoCancellation: false },
+  mixed: { label: 'Home theater, mixed output', monitor: false, echoCancellation: false, mixed: true },
   computer: { label: 'This computer', monitor: false, echoCancellation: true },
 };
 
 const DEFAULTS = {
   setup: 'computer', deviceId: '', enabled: false, monitor: false,
   volume: 0.9, reverb: 0.25, scoring: true, level: 'medium', delayMs: 0, lane: true, words: true,
+  unmixDelay: 0, // seconds the music took to come back last time (mixed setup)
   duet: false, second: '', // second mic: 'split' (right channel), a device id, or '' to work it out
 };
 
@@ -38,6 +43,7 @@ class Ear {
     this.tap = ctx.createGain(); // the raw mic, for recording sung lines (word check)
     this.level = 0;
     this.track = null;
+    this.unmixer = null; // takes the music out before this ear hears it
   }
 
   connect(node, channel, track) {
@@ -60,7 +66,7 @@ class Ear {
     return yin(x, x.length - NEEDED, { threshold: 0.15, gate: 0.006 });
   }
 
-  get latency() { return this.track?.getSettings?.().latency || 0.01; }
+  get latency() { return this.unmixer?.latency ?? (this.track?.getSettings?.().latency || 0.01); }
 }
 
 /**
@@ -77,8 +83,12 @@ export function oneMic(left, right) {
 }
 
 export class Mic {
-  constructor(ctx) {
+  /** music: the node everything the app plays goes through. */
+  constructor(ctx, music) {
     this.ctx = ctx;
+    this.music = music;
+    this.unmixer = null;     // mixed setup: takes the music out of the input
+    this.onUnmix = null;     // called when how well that goes changes
     this.streams = [];
     this.nodes = [];
     this.ears = [new Ear(ctx), new Ear(ctx)];
@@ -134,6 +144,9 @@ export class Mic {
     this.disable(false);
     const run = this.run = Symbol('mic');
     const s = this.settings;
+    const mixed = !!SETUPS[s.setup]?.mixed;
+    if (mixed) { s.duet = false; await Unmixer.load(this.ctx); } // both voices come mixed
+    if (this.run !== run) return;
     const trySplit = s.duet && (!s.second || s.second === 'split');
     let first = await this._open(deviceId, trySplit), second = null;
     const stop = (...all) => all.forEach((x) => x?.getTracks().forEach((t) => t.stop()));
@@ -157,11 +170,23 @@ export class Mic {
 
     this.streams = second ? [first, second] : [first];
     this.nodes = this.streams.map((x) => this.ctx.createMediaStreamSource(x));
-    for (const n of this.nodes) n.connect(this.input);
+    if (!mixed) for (const n of this.nodes) n.connect(this.input); // else playing it back would loop
     this.duet = split || !!second;
     this.split = split;
     this.same = 0;
-    if (split) {
+    if (mixed) {
+      this.unmixer = new Unmixer(this.ctx, this.music, {
+        delay: s.unmixDelay,
+        onChange: () => {
+          const u = this.unmixer;
+          if (u?.found) { s.unmixDelay = u.lag / this.ctx.sampleRate; save(s); }
+          this.onUnmix?.();
+        },
+      });
+      this.nodes[0].connect(this.unmixer.node, 0, 0);
+      this.ears[0].connect(this.unmixer.node, 0, first.getAudioTracks()[0]);
+      this.ears[0].unmixer = this.unmixer;
+    } else if (split) {
       const sides = this.ctx.createChannelSplitter(2);
       this.nodes[0].connect(sides);
       this.nodes.push(sides);
@@ -182,9 +207,11 @@ export class Mic {
 
   disable(persist = true) {
     this.run = null;
+    this.unmixer?.close();
+    this.unmixer = null;
     for (const n of this.nodes) n.disconnect();
     for (const x of this.streams) x.getTracks().forEach((t) => t.stop());
-    for (const ear of this.ears) { ear.track = null; ear.level = 0; }
+    for (const ear of this.ears) { ear.track = null; ear.level = 0; ear.unmixer = null; }
     this.nodes = [];
     this.streams = [];
     this.duet = false;
@@ -220,6 +247,7 @@ export class Mic {
   async setSetup(name) {
     this.settings.setup = name;
     this.settings.monitor = SETUPS[name].monitor;
+    if (SETUPS[name].mixed) { this.settings.duet = false; this.duetNote = ''; }
     this._apply();
     save(this.settings);
     if (this.on) await this.enable();
@@ -249,13 +277,16 @@ export class Mic {
 
   /** How far behind the music the analysed voice is, in seconds. */
   scoreDelay(k = 0) {
-    return this.ears[k].latency + NEEDED / 2 / RATE + this.settings.delayMs / 1000;
+    return this.ears[k].latency + NEEDED / 2 / RATE + this.correction;
   }
 
   /** How long after being sung a mic sample reaches the audio graph, in seconds. */
   inputDelay(k = 0) {
-    return this.ears[k].latency + this.settings.delayMs / 1000;
+    return this.ears[k].latency + this.correction;
   }
+
+  /** The delay set by hand, in seconds. The mixed setup measures its own. */
+  get correction() { return this.unmixer ? 0 : this.settings.delayMs / 1000; }
 
   /** Delay of the monitored voice through the speakers, in milliseconds. */
   get latencyMs() {
